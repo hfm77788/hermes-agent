@@ -30,6 +30,9 @@ def _capture_server(monkeypatch):
     class FakeServer:
         def __init__(self, home=None, verb_handlers=None):
             captured["verbs"] = set(verb_handlers or {})
+            # v0.23.5 boot path mounts webapp/hosted private verbs onto the
+            # live server; the real GatewayControlServer inits this dict.
+            self.private_handlers = {}
 
         ticket_store = None
 
