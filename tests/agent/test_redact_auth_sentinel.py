@@ -115,7 +115,7 @@ class TestR2PlaceholderExemption:
     def test_docs_example_block_untouched(self):
         docs = (
             'API_DOCS = {\n'
-            '    "auth_example": "Authorization: Bearer ***",\n'
+            '    "auth_example": "Authorization: Bearer $TOKEN",\n'
             '    "basic_example": "Authorization: Basic PLACEHOLDER",\n'
             '}\n'
             'def render(key):\n'
@@ -125,7 +125,7 @@ class TestR2PlaceholderExemption:
 
     def test_key_name_scenario_untouched(self):
         # Probe 3 from the ledger: the whole header as a dict KEY with a placeholder value.
-        text = 'cfg = {"Authorization: Bearer ***": 1}'
+        text = 'cfg = {"Authorization: Bearer $API_KEY": 1}'
         assert _read_view(text) == text
 
     def test_bare_scheme_line_untouched(self):
@@ -194,12 +194,12 @@ class TestAuthorizationKeyNamesAndContainers:
     """The header hidden inside code structures: string values, dict keys, printed."""
 
     def test_string_literal_credential_becomes_sentinel(self):
-        src = 'auth_line = "Authorization: Bearer ***"'
+        src = 'auth_line = "Authorization: Bearer ' + LONG_FAKE + '"'
         out = _read_view(src)
         assert LONG_FAKE not in out and "\u00abredacted" in out
 
     def test_dict_key_scenario_real_value_masked(self):
-        src = 'cfg = {"Authorization: Bearer ***": 1}'
+        src = 'cfg = {"Authorization: Bearer ' + LONG_FAKE + '": 1}'
         out = _read_view(src)
         assert LONG_FAKE not in out and "\u00abredacted" in out
 
@@ -216,7 +216,7 @@ class TestWriteBackRoundTripIsSafe:
     def test_view_written_back_leaves_valid_python(self):
         src = (
             "def call(key):\n"
-            '    return {"Authorization: Bearer ***"}\n'
+            '    return {"Authorization: Bearer $TOKEN"}\n'
         )
         view = _read_view(src)
         compile(view, "<round-trip>", "exec")            # a sentinel body stays legal string text

@@ -303,8 +303,9 @@ def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool
         return m.group(0)
     if _already_masked_auth_value(value, m.string[m.end(3):]):
         return m.group(0)
+    probe = value[1:] if value[:2] == "\\$" else value
     if (exempt_placeholders
-            and (value[0] in "$<{" + "%" or value.isdigit()
+            and (probe[0] in "$<{" + "%" or probe.isdigit()
                  or is_word_placeholder(value)
                  or value.lower() in _AUTH_SCHEME_WORDS)):
         return m.group(0)

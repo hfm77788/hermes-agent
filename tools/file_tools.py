@@ -36,7 +36,8 @@ from tools.file_tools_paths import (
 from tools.file_tools_write_guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
-    _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal)
+    _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal,
+    _plain_text_or_none, star_contamination_warning)
 from tools.file_tools_read_tracking import (
     _bump_consecutive, _cap_read_tracker_data, _carry_full_write_baselines, _check_file_staleness,
     _check_not_found_cache, _dedup_lookup, _known_full_content_sha256,
@@ -954,8 +955,15 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
             warnings = _edit_warnings([path], path_to_resolved, task_id)
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
+            _star_before = _plain_text_or_none(_resolved or path)
             result = _get_file_ops(task_id).write_file(_resolved or path, content)
             result_dict = result.to_dict()
+            if not result_dict.get("error"):
+                # R3 backstop (gov t_53ef344a): flag mask text this write introduced —
+                # notice only, never a block, never a rewrite.
+                _star = star_contamination_warning(_resolved or path, _star_before)
+                if _star:
+                    warnings = warnings + [_star]
             if warnings:
                 result_dict["_warning"] = warnings[0]
             if rewrite_hint and not result_dict.get("error"):
@@ -1047,6 +1055,11 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
             # Whole-file knowledge held BEFORE the patch reads, under the same locks. Like
             # every baseline check it stats the host path, so a sandbox path carries nothing.
             _known = _known_full_content_sha256(_path_to_resolved.values(), task_id)
+            # R3: snapshot the pre-write text of content targets, under the locks.
+            _star_before = {}
+            for _p in _content_write_paths:
+                _star_r = _path_to_resolved.get(_p) or _p
+                _star_before[_star_r] = _plain_text_or_none(_star_r)
 
             # Hand the shell layer the RESOLVED targets so both layers agree on
             # which file is edited even when the shell's cwd differs.
@@ -1068,6 +1081,12 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
             result_dict = result.to_dict()
             if stale_warnings:
                 result_dict["_warning"] = " | ".join(stale_warnings)
+            if not result_dict.get("error"):
+                _star_notes = [note for note in (star_contamination_warning(_r, _prev)
+                                                 for _r, _prev in _star_before.items()) if note]
+                if _star_notes:
+                    result_dict["_warning"] = " | ".join(
+                        [w for w in (result_dict.get("_warning"), *_star_notes) if w])
             if not result_dict.get("error"):
                 # Report the ABSOLUTE path(s) actually patched so a wrong-cwd
                 # mismatch is visible instead of silently landing elsewhere.
