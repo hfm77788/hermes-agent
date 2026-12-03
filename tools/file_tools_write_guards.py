@@ -12,6 +12,7 @@ whole-file overwrite of content this task never saw or that changed since.
 
 import fnmatch
 import os
+import re
 import unicodedata
 from pathlib import Path
 
@@ -664,3 +665,58 @@ def _looks_like_read_file_line_numbered_content(content: str) -> bool:
 def _is_internal_file_tool_content(content: str) -> bool:
     """Return True when content is file-tool display text, not intended file bytes."""
     return _is_internal_file_status_text(content) or _looks_like_read_file_line_numbered_content(content)
+
+# ---------------------------------------------------------------------------
+# Post-write star alert (gov t_53ef344a R3 backstop)
+# ---------------------------------------------------------------------------
+
+# Literal shapes the redactor emits; a NEW one landing on an Authorization-style line means
+# a redacted read view was copied back into the file. The auth pass keeps these shapes
+# stable across reads (R2 idempotence), so a hit is a pre-fix redacted view or hand-typed
+# mask text — either way the model should re-read the original, not keep editing blind.
+_STAR_MASK_FORMS_RE = re.compile("\\*{3}|\u00abredacted")
+
+
+def _plain_text_or_none(path: str) -> str | None:
+    """Current text content of a file; None when absent, unreadable or not UTF-8 text.
+
+    A non-text or vanished target simply opts out of the star check — it must never make
+    the write itself fail."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def star_contamination_warning(resolved_path: str, previous: str | None) -> str | None:
+    """One-line notice when THIS write introduced literal mask text (three stars or the
+    redaction sentinel) on a line that also names an Authorization header.
+
+    Pure detection: never blocks, never rewrites — gov t_53ef344a R3. Lines that already
+    carried the mask before the write stay quiet (deliberate doc fixtures round-trip
+    silently); the header-name gate means prose emphasis stars are fine. Tells the agent
+    to re-read the original through a channel that is not redacted and restore the true
+    content if the mask was unintended."""
+    from agent.redact import _AUTH_GATE_RE  # single source for the header-name gate
+
+    current = _plain_text_or_none(resolved_path)
+    if current is None:
+        return None
+    previous_lines = set((previous or "").splitlines())
+    for number, line in enumerate(current.splitlines(), 1):
+        if (line not in previous_lines and _STAR_MASK_FORMS_RE.search(line)
+                and _AUTH_GATE_RE.search(line)):
+            return (
+                f"{resolved_path} line {number} now contains literal redaction mask text "
+                "(three stars or a sentinel) on an Authorization-style line - a redacted "
+                "read view was probably written back verbatim. The write succeeded and was "
+                "NOT modified; if unintended, re-read the original file through a "
+                "non-redacting channel (e.g. a base64 dump) and restore the true content."
+            )
+    return None

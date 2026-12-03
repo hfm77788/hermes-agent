@@ -28,8 +28,8 @@ from agent.redact_credential_stores import (
 )
 from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
-    _SECRET_HEADER_JSON_UNTERMINATED_RE, json_header_value_is_credential, redact_cookie_assignments,
-    redact_header_credentials,
+    _SECRET_HEADER_JSON_UNTERMINATED_RE, json_header_value_is_credential, redact_auth_header_value,
+    redact_cookie_assignments, redact_header_credentials,
 )
 from agent.redact_partial_keys import _redact_partial_private_keys
 from agent.redact_hermes_home import _is_under_hermes_home
@@ -1597,7 +1597,10 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _BASIC_PAIR_ASSIGN_RE.sub(_basic_pair, text)
 
     if _AUTH_GATE_RE.search(text):  # cheapest gate over every casing
-        text = _AUTH_HEADER_RE.sub(lambda m: m.group(1) + (m.group(2) or "") + _mask_token(m.group(3)), text)
+        # R1 (gov t_53ef344a): read views get the non-reusable sentinel, like every sibling.
+        _auth_mask = _mask_token_nonreusable if file_read else _mask_token
+        text = _AUTH_HEADER_RE.sub(
+            lambda m: redact_auth_header_value(m, _auth_mask, code_file, _is_flag_placeholder), text)
 
     if ":" in text:
         text = redact_header_credentials(text)
