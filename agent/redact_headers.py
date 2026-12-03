@@ -1,8 +1,9 @@
 """Credential-bearing HTTP header masking for agent.redact.
 
 API-key style headers (``x-api-key``…) and Cookie / Set-Cookie headers in raw header lines,
-curl ``-H`` arguments, mid-line log text and JSON-serialized request dumps. Authorization
-headers stay in agent/redact.py (they carry a scheme word).
+curl ``-H`` arguments, mid-line log text and JSON-serialized request dumps. The Authorization
+header pass stays in agent/redact.py (its regex carries a scheme word); this module renders
+one of its matches (``redact_auth_header_value``).
 """
 
 import re
@@ -259,3 +260,52 @@ def redact_cookie_assignments(text: str, mask) -> str:
     """``cookie=`` / ``*_COOKIE=`` assignment values (an ``=`` gated assignment pass in
     agent/redact.py)."""
     return _COOKIE_ASSIGN_RE.sub(lambda m: _redact_cookie_assignment(m, mask), text)
+
+
+# Mirrors the _AUTH_SCHEME_WORD alternatives in agent/redact.py on purpose: a bare scheme
+# word standing as the whole value (``Authorization: Bearer``) names the auth scheme, it is
+# not a credential, and masking it would rewrite every ``Bearer``-only doc line into dead
+# mask text (gov t_53ef344a).
+_AUTH_SCHEME_WORDS = frozenset({"bearer", "basic", "bot", "token", "digest",
+                                   "negotiate", "ntlm", "oauth"})
+
+
+def _already_masked_auth_value(value: str, following: str) -> bool:
+    """True when the captured value IS a mask an earlier pass emitted (three stars, a
+    sentinel, ``[REDACTED]`` — including ``[REDACTED`` cut at its space by the value class
+    with the remainder in ``following``). The redactor must be idempotent on its own
+    output: re-masking a sentinel down to literal mask text is what turned a second read
+    into new corruption material (gov t_53ef344a B4)."""
+    if _MASKED_VALUE_RE.match(f"{value}\n"):
+        return True
+    return value == "[REDACTED" and following.startswith(" PRIVATE KEY]")
+
+
+def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool,
+                             is_word_placeholder) -> str:
+    """Render one Authorization header match from agent/redact.py.
+
+    ``mask`` is the channel's mask function: the file_read channel passes the non-reusable
+    sentinel so a read view never hands back head/tail text shaped like a usable key that
+    an agent writes straight back into the file (R1 — parity with every sibling pass that
+    already gates on file_read). Values that ARE an earlier mask round-trip untouched on
+    every channel (idempotence).
+
+    ``exempt_placeholders`` (the code_file channel) additionally skips values whose SHAPE
+    is a reference: dollar/brace/angle/percent forms, pure digits, metavar or prose words,
+    PLACEHOLDER / CHANGE_ME / YOUR-underscore style words, or a bare scheme name (R2) — so
+    docs, templates and format strings survive a read-then-write round trip. Exemption is
+    by shape ONLY: never length, never entropy — a high-entropy value stays masked even in
+    a code file (B3).
+    """
+    value = m.group(3)
+    if not value:
+        return m.group(0)
+    if _already_masked_auth_value(value, m.string[m.end(3):]):
+        return m.group(0)
+    if (exempt_placeholders
+            and (value[0] in "$<{" + "%" or value.isdigit()
+                 or is_word_placeholder(value)
+                 or value.lower() in _AUTH_SCHEME_WORDS)):
+        return m.group(0)
+    return m.group(1) + (m.group(2) or "") + mask(value)
