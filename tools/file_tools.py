@@ -37,7 +37,7 @@ from tools.file_tools_write_guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
     _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal,
-    _plain_text_or_none, star_contamination_warning)
+    _plain_text_or_none, sentinel_writeback_blocker, star_contamination_warning)
 from tools.file_tools_read_tracking import (
     _bump_consecutive, _cap_read_tracker_data, _carry_full_write_baselines, _check_file_staleness,
     _check_not_found_cache, _dedup_lookup, _known_full_content_sha256,
@@ -916,6 +916,36 @@ def _whole_file_rewrite_hint(task_id: str, resolved: str | None, new_content: st
     )
 
 
+def _ops_text(file_ops, path: str) -> str | None:
+    """Pre-write text of a target THROUGH its own file_ops backend (F04, rev C).
+
+    The star/sentinel guards must compare against the bytes the write will actually
+    replace — in a hosted scope the host path may not exist, may be a different file, or
+    may be huge. ``read_file_raw`` is the backend-correct whole-file read: it already
+    refuses non-regular files, binaries and oversized targets, so any miss simply opts
+    out of the R3 check instead of failing the write."""
+    try:
+        result = file_ops.read_file_raw(path)
+    except Exception:
+        result = None
+    if result is not None and not getattr(result, "error", None) \
+            and not getattr(result, "is_binary", False) \
+            and not getattr(result, "is_image", False):
+        content = getattr(result, "content", None)
+        if isinstance(content, str):
+            return content
+    # Backend read unavailable (hosted env probe failure, missing result): fall back to
+    # the bounded HOST read — strictly the pre-rev-C behavior, so the snapshot never gets
+    # worse than what the B round shipped, and a vanished path still means None (opt out).
+    # HOSTED SCOPE EXCEPTION: in a hosted run the host path is not the write target at
+    # all, so a host fallback read could stat/read the host tree for a relative sandbox
+    # path. Never touch the host here — opting out of the R3 check is the safe answer.
+    from tools.environments.sandbox_scope import hosted_scope
+    if hosted_scope() is not None:
+        return None
+    return _plain_text_or_none(path)
+
+
 def write_file_tool(path: str, content: str, task_id: str = "default",
                     cross_profile: bool = False,
                     session_id: str | None = None) -> str:
@@ -955,17 +985,27 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 return json.dumps(_stale_write_refusal(path, blocker, _resolved), ensure_ascii=False)
             warnings = _edit_warnings([path], path_to_resolved, task_id)
             rewrite_hint = _whole_file_rewrite_hint(task_id, _resolved, content)
-            _star_before = _plain_text_or_none(_resolved or path)
-            result = _get_file_ops(task_id).write_file(_resolved or path, content)
+            _ops = _get_file_ops(task_id)
+            _target = _resolved or path
+            _star_before = _ops_text(_ops, _target)
+            # R3 rev C (gov t_53ef344a F05/F06): a NEW redaction sentinel landing on an
+            # Authorization line is a copied read view — refused HERE, before any write.
+            _sentinel = sentinel_writeback_blocker(_target, _star_before, content)
+            if _sentinel:
+                return tool_error(_sentinel)
+            result = _ops.write_file(_target, content)
             result_dict = result.to_dict()
             if not result_dict.get("error"):
-                # R3 backstop (gov t_53ef344a): flag mask text this write introduced —
-                # notice only, never a block, never a rewrite.
-                _star = star_contamination_warning(_resolved or path, _star_before)
+                # Bare-star mask text this write introduced: notice only, never a block,
+                # never a rewrite.
+                _star = star_contamination_warning(_target, _star_before,
+                                                   current=_ops_text(_ops, _target))
                 if _star:
                     warnings = warnings + [_star]
             if warnings:
-                result_dict["_warning"] = warnings[0]
+                # F03 (rev C): surface ALL warnings — the star alert must not hide behind
+                # a stale-overwrite notice (the old warnings[0] dropped every later one).
+                result_dict["_warning"] = " | ".join(warnings)
             if rewrite_hint and not result_dict.get("error"):
                 result_dict["hint"] = rewrite_hint
             if _resolved:
@@ -1055,11 +1095,18 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
             # Whole-file knowledge held BEFORE the patch reads, under the same locks. Like
             # every baseline check it stats the host path, so a sandbox path carries nothing.
             _known = _known_full_content_sha256(_path_to_resolved.values(), task_id)
-            # R3: snapshot the pre-write text of content targets, under the locks.
+            # R3 rev C: snapshot the pre-write text of content targets THROUGH the ops
+            # backend (F04), and refuse the patch before applying if its payload would
+            # newly land redaction sentinels on Authorization lines (F06).
             _star_before = {}
+            _r3_payload = new_string if mode == "replace" else (patch or "")
             for _p in _content_write_paths:
                 _star_r = _path_to_resolved.get(_p) or _p
-                _star_before[_star_r] = _plain_text_or_none(_star_r)
+                _star_before[_star_r] = _ops_text(file_ops, _star_r)
+                _sentinel = sentinel_writeback_blocker(_star_r, _star_before[_star_r],
+                                                       _r3_payload or "")
+                if _sentinel:
+                    return tool_error(_sentinel)
 
             # Hand the shell layer the RESOLVED targets so both layers agree on
             # which file is edited even when the shell's cwd differs.
@@ -1082,8 +1129,9 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
             if stale_warnings:
                 result_dict["_warning"] = " | ".join(stale_warnings)
             if not result_dict.get("error"):
-                _star_notes = [note for note in (star_contamination_warning(_r, _prev)
-                                                 for _r, _prev in _star_before.items()) if note]
+                _star_notes = [note for note in (star_contamination_warning(
+                                   _r, _prev, current=_ops_text(file_ops, _r))
+                                               for _r, _prev in _star_before.items()) if note]
                 if _star_notes:
                     result_dict["_warning"] = " | ".join(
                         [w for w in (result_dict.get("_warning"), *_star_notes) if w])

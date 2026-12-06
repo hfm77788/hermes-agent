@@ -269,6 +269,67 @@ def redact_cookie_assignments(text: str, mask) -> str:
 _AUTH_SCHEME_WORDS = frozenset({"bearer", "basic", "bot", "token", "digest",
                                    "negotiate", "ntlm", "oauth"})
 
+# R2 exemption, REV C (gov review B round, F02). The first cut exempted by shape classes
+# that a REAL credential can also wear — pure digits (numeric API secrets exist), any
+# unquoted word the flag-placeholder regex accepted (``[a-z]{1,8}`` matches plausible weak
+# passwords), and anything merely CONTAINING xxx/... (a long random key can). Those are
+# protection regressions, so the exemption is now only for shapes that CANNOT credibly be
+# secret material on the wire:
+#   * reference syntax as the FIRST character: ``$VAR`` ``${VAR}`` ``{token}`` ``<token>``
+#     ``%s`` ``%(name)s`` — none of ``$ < { %`` appears in the first position of a base64,
+#     hex, JWT or vendor-key alphabet, so a real value never starts there;
+#   * SCREAMING_SNAKE names (upper letters/digits with at least one underscore) — env-name
+#     convention; a real high-entropy key mixes case or carries symbols outside the class;
+#   * word chains where EVERY segment self-declares placeholder identity (``your-token``,
+#     ``insert-here``, ``change-me``) — passphrases like ``correct-horse-battery`` fail
+#     because their words are not placeholder vocabulary;
+#   * runs of x/X or dots used as docs fillers (``xxxx``, ``...``) only as the WHOLE value;
+#   * the redaction sentinel family stays via _already_masked_auth_value, not here.
+_SCREAMING_SNAKE_RE = re.compile(r"[A-Z][A-Z0-9]*_[A-Z0-9_]+")
+_FILLER_RUN_RE = re.compile(r"(?:[Xx]{3,}|\.{3,})")
+# Segments a placeholder can be built from; a value whose every segment is here and whose
+# at least one segment is STRONG is declaring itself a placeholder, not hiding a secret.
+_STRONG_SEGMENT_WORDS = frozenset({
+    "your", "my", "our", "sample", "example", "fake", "dummy", "placeholder",
+    "change", "changeme", "insert", "here", "redacted", "todo", "fixme",
+})
+_SEGMENT_WORDS = _STRONG_SEGMENT_WORDS | frozenset({
+    "token", "key", "keys", "api", "apikey", "secret", "value", "auth", "bearer",
+    "basic", "account", "creds", "credentials", "client", "user", "admin", "org",
+    "id", "name", "access", "refresh",
+})
+# A single word that declares placeholder identity outright; no real weak-password form
+# ("password", "admin", "test") belongs here — those must stay masked.
+_SELF_DECLARING_WORDS = frozenset({
+    "placeholder", "changeme", "change_me", "sample", "example", "fake", "dummy",
+    "todo", "fixme", "redacted", "yourtoken", "your_token", "yourkey", "your_api_key",
+})
+
+
+def _auth_shape_is_placeholder(value: str) -> bool:
+    """True only for values that CANNOT credibly be real secret material (rev C, F02).
+
+    Shape-based by necessity (the redactor sees no registry), but every accepted shape is
+    a shape real credential alphabets do not produce in that position: leading reference
+    punctuation, SCREAMING_SNAKE env names, self-declaring word chains, whole-value x/dot
+    fillers. Pure digits, short lowercase words and substring ``xxx`` — all shapes a real
+    credential can wear — are NO LONGER exempt."""
+    probe = value[1:] if value[:2] == "\\$" else value
+    probe = probe.strip().strip(")]},;:'\"")
+    if not probe:
+        return False
+    if probe[0] in "$<{%":
+        return True
+    if _SCREAMING_SNAKE_RE.fullmatch(probe) or _FILLER_RUN_RE.fullmatch(probe):
+        return True
+    low = probe.lower()
+    if low in _SELF_DECLARING_WORDS:
+        return True
+    segments = re.split(r"[-_.]", probe)
+    return (len(segments) >= 2
+            and all(seg.lower() in _SEGMENT_WORDS for seg in segments)
+            and any(seg.lower() in _STRONG_SEGMENT_WORDS for seg in segments))
+
 
 def _already_masked_auth_value(value: str, following: str) -> bool:
     """True when the captured value IS a mask an earlier pass emitted (three stars, a
@@ -281,8 +342,7 @@ def _already_masked_auth_value(value: str, following: str) -> bool:
     return value == "[REDACTED" and following.startswith(" PRIVATE KEY]")
 
 
-def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool,
-                             is_word_placeholder) -> str:
+def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool) -> str:
     """Render one Authorization header match from agent/redact.py.
 
     ``mask`` is the channel's mask function: the file_read channel passes the non-reusable
@@ -291,22 +351,17 @@ def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool
     already gates on file_read). Values that ARE an earlier mask round-trip untouched on
     every channel (idempotence).
 
-    ``exempt_placeholders`` (the code_file channel) additionally skips values whose SHAPE
-    is a reference: dollar/brace/angle/percent forms, pure digits, metavar or prose words,
-    PLACEHOLDER / CHANGE_ME / YOUR-underscore style words, or a bare scheme name (R2) — so
-    docs, templates and format strings survive a read-then-write round trip. Exemption is
-    by shape ONLY: never length, never entropy — a high-entropy value stays masked even in
-    a code file (B3).
+    ``exempt_placeholders`` (the code-file read channel, and ONLY that channel — force
+    boundaries never set it, see agent/redact.py F01) skips values whose shape CANNOT be
+    real secret material (rev C rules in ``_auth_shape_is_placeholder``) plus bare scheme
+    words, so docs, templates and format strings survive a read-then-write round trip.
     """
     value = m.group(3)
     if not value:
         return m.group(0)
     if _already_masked_auth_value(value, m.string[m.end(3):]):
         return m.group(0)
-    probe = value[1:] if value[:2] == "\\$" else value
-    if (exempt_placeholders
-            and (probe[0] in "$<{" + "%" or probe.isdigit()
-                 or is_word_placeholder(value)
-                 or value.lower() in _AUTH_SCHEME_WORDS)):
+    if exempt_placeholders and (
+            _auth_shape_is_placeholder(value) or value.lower() in _AUTH_SCHEME_WORDS):
         return m.group(0)
     return m.group(1) + (m.group(2) or "") + mask(value)

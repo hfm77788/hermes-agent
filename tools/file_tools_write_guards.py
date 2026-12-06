@@ -667,22 +667,42 @@ def _is_internal_file_tool_content(content: str) -> bool:
     return _is_internal_file_status_text(content) or _looks_like_read_file_line_numbered_content(content)
 
 # ---------------------------------------------------------------------------
-# Post-write star alert (gov t_53ef344a R3 backstop)
+# Sentinel write-back block + post-write star alert (gov t_53ef344a R3, rev C)
 # ---------------------------------------------------------------------------
 
-# Literal shapes the redactor emits; a NEW one landing on an Authorization-style line means
-# a redacted read view was copied back into the file. The auth pass keeps these shapes
-# stable across reads (R2 idempotence), so a hit is a pre-fix redacted view or hand-typed
-# mask text — either way the model should re-read the original, not keep editing blind.
+# Literal shapes the redactor emits. Rev C splits them by RECOVERABILITY: the
+# non-reusable sentinel family («redacted…», [REDACTED…]) can ONLY be redactor output — a
+# line wearing it is by construction a copied read view, so introducing one NEW such line
+# onto an Authorization-style line destroys real secret material and gets BLOCKED before
+# the write (F06). Bare ``***`` also appears in honest prose and hand-written docs, so it
+# stays a post-write NOTICE, never a block (F07 false-positive face).
 _STAR_MASK_FORMS_RE = re.compile("\\*{3}|\u00abredacted")
+_SENTINEL_FORMS_RE = re.compile(
+    "\u00abredacted[^\u00bb\\s]*\u00bb|\\[REDACTED(?:\\s+PRIVATE\\s+KEY)?\\]")
+
+# Multi-line Authorization shape (F07): the header name ends the line and the value sits
+# on a following continuation line, e.g. ``"Authorization":\n    "«redacted-secret»"``.
+_HEADER_SUSPENDED_RE = re.compile(r"[:=]\s*[\"']?\s*$")
+
+_MAX_ALERT_LINES = 5
+_MAX_SNAPSHOT_BYTES = 1_000_000
 
 
-def _plain_text_or_none(path: str) -> str | None:
-    """Current text content of a file; None when absent, unreadable or not UTF-8 text.
+def _plain_text_or_none(path: str, max_bytes: int = _MAX_SNAPSHOT_BYTES) -> str | None:
+    """Current text content of a HOST path; None when absent, not a regular file, too
+    large or not UTF-8 text.
 
-    A non-text or vanished target simply opts out of the star check — it must never make
-    the write itself fail."""
+    F04 (rev C): a single stat first — only a bounded regular file is opened (a FIFO or
+    device must never block or balloon this thread), and reads past the cap opt out. The
+    file-tool callers read through the file_ops backend instead; this direct helper stays
+    for the pure-contract surface and must fail soft exactly the same way: it may never
+    make the write itself fail.
+    """
+    import stat as _stat
     try:
+        st = os.stat(path)
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
         raw = Path(path).read_bytes()
     except OSError:
         return None
@@ -694,29 +714,102 @@ def _plain_text_or_none(path: str) -> str | None:
         return None
 
 
-def star_contamination_warning(resolved_path: str, previous: str | None) -> str | None:
-    """One-line notice when THIS write introduced literal mask text (three stars or the
-    redaction sentinel) on a line that also names an Authorization header.
+def _masked_auth_hits(text: str, forms_re) -> list[int]:
+    """1-based line numbers where a mask form sits on an Authorization-style line.
 
-    Pure detection: never blocks, never rewrites — gov t_53ef344a R3. Lines that already
-    carried the mask before the write stay quiet (deliberate doc fixtures round-trip
-    silently); the header-name gate means prose emphasis stars are fine. Tells the agent
-    to re-read the original through a channel that is not redacted and restore the true
-    content if the mask was unintended."""
+    Covers the continuation shape (F07): a masked line also counts when it sits directly
+    under a line whose Authorization header ends SUSPENDED (name present, value on the
+    next line) — the header-name-only line itself never holds the mask, so no window is
+    opened for prose emphasis stars."""
     from agent.redact import _AUTH_GATE_RE  # single source for the header-name gate
 
-    current = _plain_text_or_none(resolved_path)
+    hits: list[int] = []
+    previous_gated_suspended = False
+    for number, line in enumerate(text.splitlines(), 1):
+        gated = bool(_AUTH_GATE_RE.search(line))
+        if (gated or previous_gated_suspended) and forms_re.search(line):
+            hits.append(number)
+        previous_gated_suspended = gated and bool(_HEADER_SUSPENDED_RE.search(line))
+    return hits
+
+
+def sentinel_writeback_blocker(resolved_path: str, previous: str | None,
+                               content: str) -> str | None:
+    """Refuse a write that would NEWLY land redaction sentinels on Authorization lines.
+
+    The corruption story (issue-1208): the model copies a redacted read view back
+    verbatim, turning real credentials into dead marker text no later read can restore.
+    R3 rev C stops that AT the write instead of only announcing it after the fact (F06):
+    a line already on disk keeps quiet (round-tripping a file whose sentinel predates
+    this write must not lock the file), but every sentinel-shaped line this write would
+    newly introduce onto an Authorization-style line (including the multi-line
+    continuation shape) refuses the whole write, UNMODIFIED disk included.
+
+    The message must not suggest any channel that bypasses read-view redaction to
+    recover the secret (F05) — recovery routes are the file's own history or the
+    credential's origin."""
+    if not content:
+        return None
+    previous_lines = set((previous or "").splitlines())
+    new_lines = content.splitlines()
+    hits = [n for n in _masked_auth_hits("\n".join(new_lines), _SENTINEL_FORMS_RE)
+            if new_lines[n - 1] not in previous_lines]
+    if not hits:
+        return None
+    shown = ", ".join(str(n) for n in hits[:_MAX_ALERT_LINES])
+    more = f" (+{len(hits) - _MAX_ALERT_LINES} more)" if len(hits) > _MAX_ALERT_LINES else ""
+    return (
+        f"{resolved_path}: write refused — line{'' if len(hits) == 1 else 's'} {shown}{more} "
+        "would put redaction sentinels (the marker the read view emits in place of a real "
+        "credential) onto Authorization header lines. Those markers are display text, not "
+        "file content: writing them back replaces real secrets with dead text no read of "
+        "this file can recover. The file was NOT modified. To change this file without "
+        "destroying its secrets, use a targeted patch (old_string/new_string) that leaves "
+        "the auth lines out of the payload; if the true values are genuinely needed, take "
+        "them from the file's version history, the credential store, or their owner — "
+        "never by trying to route around the read-view redaction."
+    )
+
+
+def star_contamination_warning(resolved_path: str, previous: str | None,
+                               current: str | None = None) -> str | None:
+    """One-line notice when THIS write introduced literal mask text (three stars or a
+    redaction sentinel) on an Authorization-style line.
+
+    Detection net for the BARE-STAR shape: sentinel shapes are refused pre-write by
+    ``sentinel_writeback_blocker``, but ``***`` also occurs in honest docs and emphasis,
+    so it warns instead of blocking — notice only, never a rewrite (R3). Lines that
+    already carried the mask before the write stay quiet (deliberate doc fixtures
+    round-trip silently); the header-name gate means prose emphasis stars elsewhere are
+    fine. Rev C reports up to _MAX_ALERT_LINES matching lines in one note (F07: not just
+    the first), covers the continuation shape, and (F05) points recovery at version
+    control / the credential store / the owner — never at a non-redacting read channel."""
+    if current is None:
+        # A hosted caller passes current=None to OPT OUT (its ``_ops_text`` backend read
+        # found nothing): the host path is not the write target there, so the host
+        # fallback below would stat/read this host's tree for a sandbox path — a
+        # relative one even anchors on the host process cwd. Never touch the host in
+        # a hosted scope; outside one the fallback keeps today's local behavior.
+        from tools.environments.sandbox_scope import hosted_scope
+        if hosted_scope() is not None:
+            return None
+        current = _plain_text_or_none(resolved_path)
     if current is None:
         return None
     previous_lines = set((previous or "").splitlines())
-    for number, line in enumerate(current.splitlines(), 1):
-        if (line not in previous_lines and _STAR_MASK_FORMS_RE.search(line)
-                and _AUTH_GATE_RE.search(line)):
-            return (
-                f"{resolved_path} line {number} now contains literal redaction mask text "
-                "(three stars or a sentinel) on an Authorization-style line - a redacted "
-                "read view was probably written back verbatim. The write succeeded and was "
-                "NOT modified; if unintended, re-read the original file through a "
-                "non-redacting channel (e.g. a base64 dump) and restore the true content."
-            )
-    return None
+    current_lines = current.splitlines()
+    hits = [n for n in _masked_auth_hits(current, _STAR_MASK_FORMS_RE)
+            if current_lines[n - 1] not in previous_lines]
+    if not hits:
+        return None
+    shown = ", ".join(str(n) for n in hits[:_MAX_ALERT_LINES])
+    more = f" (+{len(hits) - _MAX_ALERT_LINES} more)" if len(hits) > _MAX_ALERT_LINES else ""
+    return (
+        f"{resolved_path} line{'' if len(hits) == 1 else 's'} {shown}{more} now contain "
+        "literal mask text (three stars or a sentinel) on Authorization-style lines - a "
+        "redacted read view was probably written back verbatim. The write succeeded and "
+        "was NOT modified; the real values cannot be recovered from this file. If the "
+        "mask was unintended, restore them from the file's version history, the "
+        "credential store, or its owner - do not try to fetch them through a "
+        "non-redacting channel."
+    )

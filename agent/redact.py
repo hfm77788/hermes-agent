@@ -1599,8 +1599,11 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     if _AUTH_GATE_RE.search(text):  # cheapest gate over every casing
         # R1 (gov t_53ef344a): read views get the non-reusable sentinel, like every sibling.
         _auth_mask = _mask_token_nonreusable if file_read else _mask_token
+        # F01 (rev C): ``force`` is the never-raw safety boundary — the code-file shape
+        # exemption must never widen it, whatever combination a caller passes in.
+        _auth_exempt = bool(code_file) and not force
         text = _AUTH_HEADER_RE.sub(
-            lambda m: redact_auth_header_value(m, _auth_mask, code_file, _is_flag_placeholder), text)
+            lambda m: redact_auth_header_value(m, _auth_mask, _auth_exempt), text)
 
     if ":" in text:
         text = redact_header_credentials(text)

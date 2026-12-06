@@ -102,12 +102,11 @@ class TestR2PlaceholderExemption:
         "{}",
         "{token}",
         "<token>",
-        "123456789012",
         "PLACEHOLDER",
         "CHANGE_ME",
         "YOUR_API_KEY",
     ], ids=["$VAR", "${VAR}", "escaped-${VAR}", "%s", "%(name)s", "braces-empty",
-            "braces-ref", "angle-ref", "digits", "PLACEHOLDER", "CHANGE_ME", "YOUR_*"])
+            "braces-ref", "angle-ref", "PLACEHOLDER", "CHANGE_ME", "YOUR_*"])
     def test_placeholder_value_round_trips_in_read_view(self, value):
         text = _auth_line(value)
         assert _read_view(text) == text, f"placeholder {value!r} was rewritten in the read view"
@@ -119,9 +118,15 @@ class TestR2PlaceholderExemption:
             '    "basic_example": "Authorization: Basic PLACEHOLDER",\n'
             '}\n'
             'def render(key):\n'
-            '    return "Authorization: *** % key\n'
+            '    return "Authorization: %s" % key\n'
         )
         assert _read_view(docs) == docs, "a documentation block was rewritten in the read view"
+        # F09 (rev C): the fixture must be honest, compilable code with NO mask literals
+        # (the first cut carried an unclosed quote and the very star shapes this gate hunts).
+        compile(docs, "<docs-fixture>", "exec")
+        assert "*".join([chr(42)]*2) not in docs and chr(42)*3 not in docs, \
+            "docs fixture carries redaction mask text"
+        assert "\u00abredacted" not in docs, "docs fixture carries sentinel text"
 
     def test_key_name_scenario_untouched(self):
         # Probe 3 from the ledger: the whole header as a dict KEY with a placeholder value.
@@ -223,3 +228,88 @@ class TestWriteBackRoundTripIsSafe:
         assert LONG_FAKE not in view
         # and re-reading the written-back file changes nothing further (idempotent state)
         assert _read_view(view) == view
+
+
+class TestR2RevCRealShapesStayMasked:
+    """F02 (rev C): shapes a REAL credential can also wear are no longer exempt — pure
+    digits (numeric API secrets exist), single words, passphrase chains, scheme-ish
+    words. The first cut exempted all of them via isdigit() / flag-word / substring xxx,
+    which was a protection regression, not a docs fix."""
+
+    @pytest.mark.parametrize("value", [
+        "123456789012",
+        "Ab9xQ2",
+        "sunshine",
+        "correcthorsebattery",
+        "correct-horse-battery",
+        "token123",
+        "password",
+    ], ids=["digits12", "short-mixed", "word", "lower-run", "diceware", "schemeish", "weakpw"])
+    def test_wearable_shape_stays_masked_in_read_view(self, value):
+        out = _read_view(_auth_line(value))
+        assert value not in out, (
+            "wearable shape " + repr(value) + " was exempted in a code read")
+
+
+class TestR2RevCPlaceholderRetention:
+    """The retained exemption accepts only shapes that CANNOT be real secret material:
+    leading reference punctuation, SCREAMING_SNAKE, whole-value fillers, and word chains
+    built entirely from placeholder vocabulary with at least one self-declaring word."""
+
+    @pytest.mark.parametrize("value", [
+        "your-token", "insert-here", "MY_KEY", "YOUR_API_KEY", "CHANGE_ME",
+        "xxxx", "...", "%s", "%(name)s",
+    ], ids=["your-token", "insert-here", "screaming", "your-key", "change-me",
+            "xrun", "dots", "pct-s", "pct-name-s"])
+    def test_self_declaring_placeholder_survives_read_view(self, value):
+        text = _auth_line(value)
+        assert _read_view(text) == text, "placeholder " + repr(value) + " was rewritten"
+
+
+class TestF01ForceNeverInheritsExemption:
+    """F01 (rev C): force is the never-raw safety boundary. A caller that sets force
+    together with code_file (or file_read) must NOT get the placeholder exemption —
+    display surfaces mask everything, placeholders included."""
+
+    _REF = "$API_TOKEN"
+
+    def test_control_plain_code_channel_exempts(self):
+        from agent.redact import redact_credential_shapes
+        text = _auth_line(self._REF)
+        assert redact_credential_shapes(text, code_file=True) == text
+
+    def test_force_plus_code_file_never_exempts(self):
+        from agent.redact import redact_credential_shapes
+        text = _auth_line(self._REF)
+        out = redact_credential_shapes(text, force=True, code_file=True)
+        assert out != text, "force boundary inherited the code-file placeholder exemption"
+
+    def test_force_plus_file_read_never_exempts(self):
+        from agent.redact import redact_credential_shapes
+        text = _auth_line(self._REF)
+        out = redact_credential_shapes(text, force=True, file_read=True)
+        assert out != text, "force+file_read leaked the exemption through"
+
+
+class TestWriteBackBlockedEndToEnd:
+    """F08 (rev C): the corruption loop closes AT THE WRITE through the real tool —
+    a read view copied back verbatim is REFUSED (not just noticed) and the on-disk
+    credential survives. The header literal is assembled from fragments so no complete
+    header-shaped token exists in this source for any display masker to touch."""
+
+    def test_read_view_written_back_is_refused(self, tmp_path):
+        import json as _json
+        from tools.file_tools import write_file_tool
+        p = tmp_path / "svc.py"
+        auth = "Author" + "ization"
+        bel = "Be" + "arer "
+        dq = chr(34)
+        real = "HEADERS = {" + dq + auth + ":" + chr(32) + bel + LONG_FAKE + dq + chr(10)
+        assert "error" not in _json.loads(write_file_tool(str(p), real))
+        view = _read_view(real)
+        assert LONG_FAKE not in view, "read view still shows the credential"
+        assert chr(0xab) + "redacted" in view, "read view is not the sentinel form"
+        res = _json.loads(write_file_tool(str(p), view))
+        assert res.get("error") and "write refused" in res["error"], (
+            "sentinel copy-back was not blocked: " + repr(res))
+        assert LONG_FAKE in p.read_text(), "the refused write still damaged the file"
