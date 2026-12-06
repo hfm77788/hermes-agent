@@ -224,6 +224,14 @@ class TestR3RevEContextDomainCounts:
         # rev F (E-F02): prove the counterexample actually kills the rev-D implementation
         # (test bidirectional validity): under rev-D counting (previous by ALL raw line
         # texts) this exact payload is waved through; rev-F counts hits-vs-hits and refuses.
+        # rev G (F-F04) attribution note: this is a D->F HISTORICAL-DEFECT refutation —
+        # the _revD_reference_newly below is INLINED and runs against the CURRENT tree's
+        # private API, so its []-result is proven on the shipped code. It is NOT part of
+        # an E->F behavioral differential: copying this file to a rev-E worktree turns
+        # this case red with AttributeError (rev-E's _masked_auth_hits took a joined str,
+        # rev-F takes a list) — a signature artifact, not behavioral evidence. Any
+        # cross-tree differential must record each red's actual failure type and count
+        # only AssertionError/IndexError-style outcomes as behavior.
         from collections import Counter
         from tools.file_tools_write_guards import (
             _SENTINEL_FORMS_RE, _masked_auth_hits, sentinel_writeback_blocker)
@@ -264,23 +272,13 @@ class TestR3RevEHostSnapshotNeverBlocks:
     """D-F04 (rev E): the host snapshot read may never HANG the write path — a FIFO
     must be opted out by type before the open, with O_NONBLOCK as the race backstop."""
 
-    def test_fifo_snapshot_returns_none_without_blocking(self, tmp_path: Path):
-        import os as _os
-        import time as _time
-        from tools.file_tools_write_guards import _plain_text_or_none
-        if not hasattr(_os, "mkfifo"):
-            pytest.skip("platform without mkfifo")
-        fifo = tmp_path / "pipe.fifo"
-        _os.mkfifo(str(fifo))
-        t0 = _time.monotonic()
-        assert _plain_text_or_none(str(fifo)) is None
-        assert _time.monotonic() - t0 < 2.0, "FIFO snapshot blocked the read path"
-
     def test_fifo_snapshot_hard_timeout_in_subprocess(self, tmp_path: Path):
-        # rev F (E-F03): the in-process timing assert only measures AFTER a return — if a
-        # regression blocked forever the test itself would hang, not fail. The hard bound
-        # must be independent of the measured function, so run the same call in a child
-        # the harness kills: TimeoutExpired is the failure mode for a blocking regression.
+        # rev F (E-F03) / rev G (F-F03): the ONLY FIFO case. The old in-process timing
+        # assert was itself the E-F03 hazard — a blocking regression hangs pytest
+        # instead of failing it, so a timing assert made after the call measures nothing.
+        # rev F added this subprocess case but kept the old one; keeping both means a
+        # hang regression still eats the suite. The hard bound lives in the harness:
+        # run the call in a child the harness kills — TimeoutExpired is the failure.
         import os as _os
         import subprocess
         import sys
@@ -323,15 +321,17 @@ class TestR3RevFLineModelParity:
         assert not p.exists(), "refused write still landed bytes"
 
     def test_decoded_newline_star_shape_warns_with_line_number(self):
-        # the SAME counter feeds the post-write warning; the alert path must report the
-        # hit in the decoded physical-line space (line 2), never raise.
+        # rev G (F-F02): the alert reports the SOURCE file line, not the within-domain
+        # record position — the mask sits inside source line 1 after its decoded break,
+        # so the honest number for a user facing the file is 1. The old expectation (2)
+        # leaked the decoded domain's private numbering into the user report.
         import re as _re
         from tools.file_tools_write_guards import star_contamination_warning
         current = '    "Authorization":\\x0a***\n'
         msg = star_contamination_warning("/any/path", "x = 1\n", current)
         assert msg and " now contain " in msg, repr(msg)
         nums = {int(x) for x in _re.findall(r"\d+", msg.split(" now contain")[0])}
-        assert 2 in nums, f"decoded-newline hit lost from the alert report: {msg!r}"
+        assert nums == {1}, f"hit not reported by source line: {msg!r}"
 
     def test_crossline_fragment_has_prefilter_scanner_parity(self):
         # Rev E's blob search let [REDACTED\x0aPRIVATE\x0aKEY] fire the prefilter via
@@ -357,7 +357,9 @@ class TestR3RevFLineModelParity:
         # content.splitlines() domain uses — so a decoded \x0d (lone CR) moves the auth
         # gate and the sentinel onto different lines in BOTH spellings, and the refusal
         # gate catches the continuation shape identically. Any other split convention
-        # would fork the two numbering spaces again (E-F01's failure class).
+        # would fork the two numbering spaces again (E-F01's failure class). Rev G
+        # (F-F01) keeps the splitlines convention but preserves the empty record a
+        # line-final break opens — the record count equals what the landed bytes hold.
         from tools.file_tools_write_guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines, _line_escape_variants)
         raw_line = '    "Authorization":\\x0d\\u00abredacted-secret\\u00bb'
@@ -365,3 +367,88 @@ class TestR3RevFLineModelParity:
         assert len(decoded) == 2, f"decoded CR must split: {len(decoded)} entries"
         hits = _newly_landed_mask_lines(raw_line + "\n", "", _SENTINEL_FORMS_RE)
         assert hits, "decoded-CR continuation lost by the unified line model"
+
+
+class TestR3RevGLineBoundaries:
+    """F-F01/F-F02 (rev G): the flattened model must keep the EMPTY record a decoded
+    line-final break opens (the source line's own newline lands right after it, so the
+    bytes hold a real blank line), and every report number must be the SOURCE file line
+    shared by both spelling domains. Rev F collapsed the boundary — fabricating a
+    continuation hit rev-D/E never saw (reviewer's isolated counterexample: new hit [2]) —
+    and merged raw/decoded positions under one bare integer, so reports could name a line
+    that holds no mask in either space."""
+
+    _HDR_BREAK = '    "Authorization":\\x0a'          # header line ending on a decoded break
+    _SENT_LINE = '    "\\u00abredacted-secret\\u00bb"'  # plain sentinel line
+    _IN_LINE = ('    "Authorization":\\x0a"\\u00abredacted-secret\\u00bb"'
+                )  # break mid-line: continuation inside ONE source line
+
+    def test_records_carry_source_positions_and_keep_the_opened_empty(self):
+        from tools.file_tools_write_guards import _line_escape_variants
+        assert _line_escape_variants([self._HDR_BREAK, self._SENT_LINE]) == [
+            (1, '    "Authorization":'), (1, ""), (2, '    "«redacted-secret»"')]
+        # double trailing break: BOTH empty records survive (bytes hold both blank lines)
+        assert _line_escape_variants([self._HDR_BREAK + "\\x0a"]) == [
+            (1, '    "Authorization":'), (1, ""), (1, "")]
+
+    def test_trailing_decoded_break_does_not_fabricate_a_hit(self):
+        # The reviewer's counterexample: rev-F's collapsed model pulled the sentinel
+        # line directly under the suspended header (new hit at position 2). The landed
+        # bytes hold header, BLANK, sentinel — no direct continuation, no refusal.
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_writeback_blocker)
+        content = self._HDR_BREAK + "\n" + self._SENT_LINE + "\n"
+        assert _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE) == []
+        assert sentinel_writeback_blocker("/any/path", "", content) is None, (
+            "rev-F boundary collapse: fabricated refusal from a decoded line-final break")
+
+    def test_mixed_original_blank_lines_stay_quiet(self):
+        # Original blank lines on top of the decoded break — the empty-record rule must
+        # not over- or under-count when the file ALREADY has blank runs around the header.
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_writeback_blocker)
+        content = self._HDR_BREAK + "\n\n" + self._SENT_LINE + "\n"
+        assert _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE) == []
+        assert sentinel_writeback_blocker("/any/path", "", content) is None
+
+    def test_true_in_line_continuation_is_still_refused_by_source_line(self):
+        # Fixing the false hit must not lose the true one: the mask sits directly under
+        # the decoded break INSIDE one source line -> refusal, reported as line 1.
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines)
+        content = self._IN_LINE + "\n"
+        assert _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE) == [1]
+
+    def test_in_line_refusal_end_to_end_reports_source_line(self, tmp_path: Path):
+        p = tmp_path / "client.py"
+        res = _write(p, self._IN_LINE + "\n")
+        assert res.get("error") and "write refused" in res["error"], repr(res)
+        assert "line 1 would put" in res["error"], (
+            "refusal report must name the source file line: " + res["error"][:200])
+        assert not p.exists()
+
+    def test_previous_side_round_trip_quiet_and_copy_caught(self):
+        # F-F01 asked for the previous-side regression: the empty-record rule applies to
+        # the previous model too, so exemption math compares like with like.
+        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        payload = self._IN_LINE + "\n"
+        assert sentinel_writeback_blocker("/any/path", payload, payload) is None, (
+            "existing line-final-break payload must round-trip quiet")
+        assert sentinel_writeback_blocker("/any/path", payload, payload + payload) is not None, (
+            "a SECOND copy of the payload must still be refused")
+
+    def test_report_numbers_are_source_lines_not_mixed_domains(self):
+        # F-F02 collision shape: a decoded-domain hit at record position 2 (inside
+        # source line 1) plus a raw-domain hit at line 3. Rev-F merged bare ints and
+        # reported {2, 3} — line 2 holds no mask in the raw file. Rev-G reports {1, 3}.
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_writeback_blocker)
+        content = (self._IN_LINE + "\n"
+                   '"Authorization":\n'
+                   '"' + chr(0xab) + 'redacted-other' + chr(0xbb) + '"\n')
+        hits = _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE)
+        assert hits == [1, 3], f"cross-domain numbering leaked: {hits}"
+        msg = sentinel_writeback_blocker("/any/path", "", content)
+        assert msg, "mixed-domain payload must be refused"
+        shown = {int(x) for x in __import__("re").findall(r"\d+", msg.split(" would put")[0])}
+        assert shown == {1, 3}, f"report must name source lines only: {msg[:200]}"

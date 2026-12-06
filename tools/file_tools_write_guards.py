@@ -707,8 +707,8 @@ def sentinel_form_present(text: str) -> bool:
     if any(_SENTINEL_FORMS_RE.search(line) for line in c_lines):
         return True
     if "\\u" in text or "\\x" in text:
-        return any(_SENTINEL_FORMS_RE.search(line)
-                   for line in _line_escape_variants(c_lines))
+        return any(_SENTINEL_FORMS_RE.search(text)
+                   for _src, text in _line_escape_variants(c_lines))
     return False
 
 
@@ -767,41 +767,62 @@ def _plain_text_or_none(path: str, max_bytes: int = _MAX_SNAPSHOT_BYTES) -> str 
 _HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
+# Every character str.splitlines treats as a line break — needed to spot a decoded
+# text ENDING on one (rev F, F-F01: the record that break still opens must survive).
+_LINE_TERMINATORS = "\n\r\x0b\x1c\x1d\x1e\x85\u2028\u2029\f"
 
-def _line_escape_variants(lines: list[str]) -> list[str]:
-    """Decode literal \\uXXXX / \\xHH sequences per line AND flatten (rev F, E-F01): a
-    sentinel written as ``\\u00abredacted\\u00bb`` in a patch payload is the SAME shape on
-    disk once JSON/python string escapes are expanded, so both spellings must be scanned.
-    Rev E kept the input list length fixed even when a decoded ``\\x0a`` / ``\\u000a``
-    produced a real newline — the caller then indexed that short list with line numbers
-    re-derived from a re-split of the joined text, and the two numbering spaces disagreed:
-    miscounts plus an IndexError at the chokepoint. A decoded newline IS a physical line
-    break in the final bytes, so the model must contain it: one input line expands into
-    that many entries (split by ``str.splitlines`` — the SAME line convention the raw
-    ``content.splitlines()`` domain uses), and every consumer shares this one structured
-    physical-line record.
-    Undecodable bytes keep the original line (never fabricate a hit from broken escapes)."""
-    out: list[str] = []
-    for line in lines:
+
+def _line_escape_variants(lines: list[str]) -> list[tuple[int, str]]:
+    """Decode literal \\uXXXX / \\xHH sequences per line and flatten into
+    (source_line_number, physical_text) records (rev F, E-F01; rev G, F-F01/F-F02).
+
+    A sentinel written as ``\\u00abredacted\\u00bb`` in a payload is the SAME shape on
+    disk once string escapes expand, so both spellings must be scanned. Rev E kept the
+    input list length fixed even when a decoded ``\\x0a`` produced a real newline; the
+    caller then indexed a re-split of the joined text with numbers from this short list —
+    two numbering spaces disagreed, miscounting and raising IndexError at the chokepoint.
+
+    Rev F flattened, but split each decoded line with ``str.splitlines`` only. That
+    drops the EMPTY record a decoded line-final break still opens (F-F01): a source
+    line ending in ``\\x0a`` lands in the final bytes as TWO consecutive breaks (the
+    decoded one plus the source line's own newline), i.e. a real blank line between the
+    header and the next source line. Collapsing it pulled the next source line directly
+    under a suspended Authorization header and FABRICATED a refusal the byte stream does
+    not warrant (isolated counterexample: rev-D/E saw no hit, rev-F reported a new one).
+    So: when the decoded text ends on a line break, one empty record is appended —
+    exactly what splitting ``dec + "\\n"`` would yield for this source line's bytes.
+
+    Each record also carries the SOURCE line number it expanded from (F-F02): the raw
+    and decoded spelling domains share one reporting space now, a hit in either is
+    reported by the real file line, and two domains hitting the same line dedupe onto
+    one number instead of colliding as raw within-domain integers.
+    Undecodable escapes keep the original line (never fabricate a hit from broken text)."""
+    out: list[tuple[int, str]] = []
+    for number, line in enumerate(lines, 1):
         if "\\u" not in line and "\\x" not in line:
-            out.append(line)
+            out.append((number, line))
             continue
         try:
             dec = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), line)
             dec = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), dec)
         except ValueError:
             dec = line
-        out.extend(dec.splitlines())
+        segs = dec.splitlines()
+        if dec and dec[-1] in _LINE_TERMINATORS:
+            segs.append("")
+        out.extend((number, seg) for seg in segs)
     return out
 
 
-def _mask_scan_variants(content: str, previous: str | None) -> list[tuple[list[str], list[str]]]:
-    """(content_lines, previous_lines) pairs for every spelling the masks can wear:
-    as written, and with escape sequences expanded. Both sides of each pair are
-    expanded in the same space so counts compare apples to apples."""
+def _mask_scan_variants(content: str, previous: str | None):
+    """(content_model, previous_model) pairs for every spelling the masks can wear:
+    as written, and with escape sequences expanded. A model is the shared
+    (source_line_number, physical_text) record list (rev G, F-F02); both sides of each
+    pair are expanded in the same space so counts compare apples to apples."""
     c_lines = content.splitlines()
     p_lines = (previous or "").splitlines()
-    variants = [(c_lines, p_lines)]
+    variants = [([(n, t) for n, t in enumerate(c_lines, 1)],
+                 [(n, t) for n, t in enumerate(p_lines, 1)])]
     if "\\u" in content or "\\x" in content or "\\u" in (previous or "") or "\\x" in (previous or ""):
         variants.append((_line_escape_variants(c_lines), _line_escape_variants(p_lines)))
     return variants
@@ -809,26 +830,31 @@ def _mask_scan_variants(content: str, previous: str | None) -> list[tuple[list[s
 
 def _newly_landed_mask_lines(content: str, previous: str | None,
                             forms_re) -> list[int]:
-    """1-based lines whose mask form this write would NEWLY introduce, compared in the
-    SAME domain on both sides (rev E, D-F03): the previous file is counted by its own
-    Authorization-context HIT lines, not by raw line text.
+    """Source line numbers whose mask form this write would NEWLY introduce, compared
+    in the SAME domain on both sides (rev E, D-F03) and reported in ONE numbering space
+    (rev G, F-F02: the source line, mapped back from within-domain record positions).
 
     A set cannot tell "the existing polluted line stayed" (quiet: the file predates this
     gate and round-trips must not lock it) from "one MORE copy landed" (must be caught) —
     Counter ranks fix that, but rev D still counted ALL previous lines while counting only
     auth-context hits in the new content, so a sentinel line that merely MOVED from prose
     under an Authorization header compared 1-to-1 and passed (the D round reproduced it).
-    Counting hits against hits closes that: same text in a new auth context is a NEW hit."""
+    Counting hits against hits closes that: same text in a new auth context is a NEW hit.
+    Rev F merged the two spelling domains under the within-domain integer, so a decoded
+    position (file lines after expansion differ from it) could collide with — or masquerade
+    as — a raw line number in the report; keying by source line fixes both."""
     new: dict[int, str] = {}
-    for c_lines, p_lines in _mask_scan_variants(content, previous):
-        prev_counts = Counter(p_lines[n - 1] for n in
-                              _masked_auth_hits(p_lines, forms_re))
+    for c_model, p_model in _mask_scan_variants(content, previous):
+        c_texts = [text for _src, text in c_model]
+        p_texts = [text for _src, text in p_model]
+        prev_counts = Counter(p_texts[n - 1] for n in
+                              _masked_auth_hits(p_texts, forms_re))
         seen: Counter = Counter()
-        for n in _masked_auth_hits(c_lines, forms_re):
-            line = c_lines[n - 1]
+        for n in _masked_auth_hits(c_texts, forms_re):
+            src, line = c_model[n - 1]
             seen[line] += 1
             if seen[line] > prev_counts.get(line, 0):
-                new.setdefault(n, line)
+                new.setdefault(src, line)
     return sorted(new)
 
 
