@@ -91,22 +91,22 @@ class TestR1ForceChannelsUnchanged:
 
 
 class TestR2ReferenceSyntaxExemption:
-    """R2 rev D (gov review C, F02): ONLY complete reference/interpolation syntax survives
-    a read view untouched (code_file). Convention shapes — env names, placeholder words,
-    filler runs — are real-credential-wearable and now mask (see
-    ``TestR2RevDConventionShapesMasked``)."""
+    """R2 rev E (gov review D, D-F01): ONLY closed reference syntax, every byte
+    explained by the grammar, survives a read view untouched (code_file). A default
+    clause (${VAR:-def}) carries payload bytes that may be the secret, and escaped forms
+    no longer exempt — see ``TestR2RevEExemptionShrank`` for the masked side. Convention
+    shapes — env names, placeholder words, filler runs — are real-credential-wearable and
+    mask (see ``TestR2RevDConventionShapesMasked``)."""
 
     @pytest.mark.parametrize("value", [
         "$API_TOKEN",
         "${API_TOKEN}",
-        "${DB_URL:-postgres://h}",  # closed form with default clause
-        r"\${MCP_SKILLS_API_KEY}",   # an escaped template literal (JS/shell docs)
         "%s",
         "%(name)s",
         "{token}",
         "{client.secret}",
         "<token>",
-    ], ids=["$VAR", "${VAR}", "${VAR:-def}", "escaped-${VAR}", "%s", "%(name)s",
+    ], ids=["$VAR", "${VAR}", "%s", "%(name)s",
             "braces-ref", "braces-attr", "angle-ref"])
     def test_reference_value_round_trips_in_read_view(self, value):
         text = _auth_line(value)
@@ -118,7 +118,11 @@ class TestR2ReferenceSyntaxExemption:
         "<x",             # ditto
         "%zz",            # not a conversion spec
         "Bearer%20",      # percent sign inside a real token
-    ], ids=["$first-char", "brace-open-only", "angle-open-only", "pct-junk", "pct-enc"])
+        "${API_TOKEN:-sk-live-Q7xR2mB9dF}",  # D-F01: default clause CARRIES the payload
+        "${DB_URL:-postgres://user:hunter2}",  # default clause with embedded secret
+        r"\${MCP_SKILLS_API_KEY}",  # escaped template literal: a backslash is not a reference
+    ], ids=["$first-char", "brace-open-only", "angle-open-only", "pct-junk", "pct-enc",
+            "default-clause-secret", "default-clause-url", "escaped-ref"])
     def test_reference_like_but_not_syntax_stays_masked(self, value):
         out = _read_view(_auth_line(value))
         assert value not in out, f"not a complete reference yet survived: {value!r}"
@@ -283,12 +287,49 @@ class TestR2RevDConventionShapesMasked:
         line = _auth_line(value)
         out = _read_view(line)
         assert out != line, "convention shape " + repr(value) + " survived untouched"
-        # Mask proof: the value was replaced by the read-view sentinel (or a star mask).
-        assert (chr(0xab) + "redacted") in out or chr(42) * 3 in out
+        # D-F05 (rev E): the read view must emit the NON-REUSABLE sentinel family on
+        # EVERY masked value — a bare star would keep the "valid string content an agent
+        # can copy back" property the whole gate exists to remove.
+        assert (chr(0xab) + "redacted") in out, (
+            "read view fell back to a reusable star mask for " + repr(value) + ": " + repr(out))
         if expect == "absent":
             assert value not in out, "raw convention shape still visible in the view"
-        # dots is the honest exception: the sentinel itself carries an ellipsis, so only
-        # the rewrite is provable there — no raw-secret claim is made for 3 dots.
+        # dots is the honest exception for the ABSENCE claim only: the sentinel itself
+        # carries an ellipsis, so rewriting (and the sentinel above) is all we can prove.
+
+
+class TestR2RevEExemptionShrank:
+    """D-F01 (rev E): the three concessions that widened rev D's domain are gone. Direct
+    unit probes on the shape predicate so the boundary is tested at the exact decision
+    point, not only through the redaction pipeline."""
+
+    @staticmethod
+    def _exempt(value: str) -> bool:
+        from agent.redact_headers import _auth_shape_is_placeholder
+        return _auth_shape_is_placeholder(value)
+
+    @pytest.mark.parametrize("value", [
+        "${API_TOKEN:-sk-live-Q7xR2mB9dF}",   # default clause carrying a synthetic secret
+        "${API_TOKEN:-changeme}",             # default clause at all: payload bytes
+        r"\${MCP_SKILLS_API_KEY}",            # backslash-stripped analogy
+        "$API_TOKEN,",                        # trailing punctuation after the closer
+        "${API_TOKEN};", "${API_TOKEN}\"",    # ditto, other separators
+        "%s and more",                        # conversion spec with payload tail
+    ], ids=["default-secret", "default-word", "escaped-ref", "dollar-comma",
+            "brace-semi", "brace-quote", "spec-tail"])
+    def test_widened_forms_are_not_exempt(self, value):
+        assert not self._exempt(value), "value carrying non-grammar bytes was exempted"
+
+    @pytest.mark.parametrize("value", [
+        "$API_TOKEN",
+        "${API_TOKEN}",
+        "{token}", "{client.secret}", "{token[0]}",
+        "<token>", "<client.secret>",
+        "%s", "%d", "%(name)s",
+    ], ids=["$VAR", "${VAR}", "brace-name", "brace-attr", "brace-index", "angle",
+            "angle-attr", "pct-s", "pct-d", "pct-named"])
+    def test_closed_reference_forms_remain_exempt(self, value):
+        assert self._exempt(value), "pure reference syntax lost its exemption"
 
 
 class TestF01ForceNeverInheritsExemption:

@@ -690,32 +690,47 @@ _MAX_SNAPSHOT_BYTES = 1_000_000
 
 
 def sentinel_form_present(text: str) -> bool:
-    """Cheap substring prefilter for the write chokepoint (rev D, F06): True when the
-    text carries any sentinel marker spelling, literal or backslash-escaped. This only
-    decides WHETHER to run the full judgment — ``sentinel_writeback_blocker`` does that,
-    so an over-inclusive prefilter is harmless and an under-inclusive one is not."""
-    if "\u00abredacted" in text or "[REDACTED" in text:
+    """Prefilter for the write chokepoint, DERIVED from the scanner's own matcher
+    (rev E, D-F02): True whenever ``_SENTINEL_FORMS_RE`` can match the text as written
+    OR after the same ``_line_escape_variants`` decode ``_mask_scan_variants`` applies.
+    Rev D spelled the marker vocabularies by hand and under-recognized: escaped spellings
+    like ``\\x5BREDACTED\\x5d`` decoded to a sentinel for the full scanner yet returned
+    False here, silently skipping the whole judgment — exactly the under-inclusive case
+    this prefilter must never be. Deriving from the same regex/decoder pair removes the
+    drift surface entirely; over-inclusion stays harmless (this only decides WHETHER to
+    run ``sentinel_writeback_blocker``)."""
+    if _SENTINEL_FORMS_RE.search(text):
         return True
-    low = text.lower()
-    return "\\u00abredacted" in low or "\\xabredacted" in low
+    if "\\u" in text or "\\x" in text:
+        decoded = "\n".join(_line_escape_variants(text.splitlines()))
+        return bool(_SENTINEL_FORMS_RE.search(decoded))
+    return False
 
 
 def _plain_text_or_none(path: str, max_bytes: int = _MAX_SNAPSHOT_BYTES) -> str | None:
     """Current text content of a HOST path; None when absent, not a regular file, too
     large or not UTF-8 text.
 
-    F04 (rev D): the size bound is enforced by the READ, not by a stat that raced ahead of
-    it: open with O_NOFOLLOW, ``fstat`` the SAME fd (no stat→open swap window), then read
-    at most ``max_bytes + 1`` bytes — a file past the cap opts out without ever being
-    fully read. The file-tool callers read through the file_ops backend instead; this
-    direct helper stays for the pure-contract surface and must fail soft exactly the same
-    way: it may never make the write itself fail.
+    F04 (rev E, D-F04): the type check happens BEFORE the open can block. A FIFO would
+    hang a plain O_RDONLY open until some writer appeared, so an lstat first opts non-regular
+    paths out without ever opening, and the open itself carries O_NONBLOCK so an
+    lstat→open swap to a FIFO/device cannot hang either. The size bound is still enforced by
+    the READ, not by a stat that raced ahead of it: ``fstat`` the SAME fd (no stat→open swap
+    window for regular files), then read at most ``max_bytes + 1`` bytes — a file past the
+    cap opts out without ever being fully read. The file-tool callers read through the
+    file_ops backend instead; this direct helper stays for the pure-contract surface and
+    must fail soft exactly the same way: it may never make the write itself fail.
     """
     import stat as _stat
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NONBLOCK", 0))
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = None
     try:
+        if not _stat.S_ISREG(os.lstat(path).st_mode):
+            # FIFO, socket, device, directory, symlink — never open it blind: opening a
+            # FIFO for reading BLOCKS on a writer that may never come (D round proved it).
+            return None
         fd = os.open(path, flags | nofollow)
         st = os.fstat(fd)
         if not _stat.S_ISREG(st.st_mode):
@@ -781,16 +796,20 @@ def _mask_scan_variants(content: str, previous: str | None) -> list[tuple[list[s
 
 def _newly_landed_mask_lines(content: str, previous: str | None,
                             forms_re) -> list[int]:
-    """1-based lines whose mask form this write would NEWLY introduce, by occurrence
-    count, not by set membership (rev D, F07).
+    """1-based lines whose mask form this write would NEWLY introduce, compared in the
+    SAME domain on both sides (rev E, D-F03): the previous file is counted by its own
+    Authorization-context HIT lines, not by raw line text.
 
     A set cannot tell "the existing polluted line stayed" (quiet: the file predates this
-    gate and round-trips must not lock it) from "one MORE copy of that exact line landed"
-    (must be caught). Counter ranks do: the k-th occurrence of a hit line is new only when
-    k exceeds how often that line already sat on disk."""
+    gate and round-trips must not lock it) from "one MORE copy landed" (must be caught) —
+    Counter ranks fix that, but rev D still counted ALL previous lines while counting only
+    auth-context hits in the new content, so a sentinel line that merely MOVED from prose
+    under an Authorization header compared 1-to-1 and passed (the D round reproduced it).
+    Counting hits against hits closes that: same text in a new auth context is a NEW hit."""
     new: dict[int, str] = {}
     for c_lines, p_lines in _mask_scan_variants(content, previous):
-        prev_counts = Counter(p_lines)
+        prev_counts = Counter(p_lines[n - 1] for n in
+                              _masked_auth_hits("\n".join(p_lines), forms_re))
         seen: Counter = Counter()
         for n in _masked_auth_hits("\n".join(c_lines), forms_re):
             line = c_lines[n - 1]

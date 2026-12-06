@@ -15,6 +15,8 @@ Test class names carry the channel: a failure says which channel broke.
 import json
 from pathlib import Path
 
+import pytest
+
 from tools.file_tools import patch_tool, write_file_tool
 from tools.file_tools_write_guards import star_contamination_warning
 
@@ -61,7 +63,7 @@ class TestR3StarAlertWriteFile:
     def test_continuation_sentinel_line_is_refused(self, tmp_path: Path):
         # F07: header name and masked value on SEPARATE lines is the same corruption.
         p = tmp_path / "conf.json"
-        body = '{"Authorization":\n    "%s"}\n' % _SENT
+        body = '{"Authorization":\n    "' + _SENT + '"}\n'
         res = _write(p, body)
         assert res.get("error"), f"continuation-shape sentinel not blocked: {res!r}"
         assert not p.exists()
@@ -103,7 +105,7 @@ class TestR3SentinelBlockPatchChannel:
     def test_replace_mode_sentinel_writeback_is_refused(self, tmp_path: Path):
         p = tmp_path / "client.py"
         _write(p, "HEADERS = {}\n")
-        res = _patch_replace(p, "HEADERS = {}", 'HEADERS = {"Authorization: Bearer %s"}' % _SENT)
+        res = _patch_replace(p, "HEADERS = {}", 'HEADERS = {"Authorization: Bearer ' + _SENT + '"}')
         assert res.get("error"), f"patch channel did not refuse the sentinel: {res!r}"
         assert "write refused" in res["error"]
         assert "HEADERS = {}" in p.read_text(), "refused patch still mutated the file"
@@ -171,3 +173,73 @@ class TestR3HelperContract:
         p = tmp_path / "conf.txt"
         p.write_text("authorization: ***\nsecond: ok\n")
         assert star_contamination_warning(str(p), "authorization: ***\nsecond: ok\n") is None
+
+
+class TestR3RevEPrefilterRecognitionDomain:
+    """D-F02 (rev E): the prefilter must never recognize LESS than the full scanner.
+    Rev D hand-listed spellings and missed escaped ones the scanner decodes, silently
+    skipping the judgment. The prefilter now DERIVES from the same matcher+decoder, so
+    recognition parity is asserted at both levels (prefilter + end-to-end refusal)."""
+
+    @pytest.mark.parametrize("body", [
+        'cfg = {"Authorization: \\x5BREDACTED\\x5d"}',     # hex-escaped brackets
+        'cfg = {"Authorization: \\u005bREDACTED\\u005d"}',   # unicode-escaped brackets
+        'cfg = {"Authorization: \\u00abredacted-secret\\u00bb"}',  # unicode-escaped sentinel
+        'cfg = {"Authorization: ' + chr(0xab) + 'redacted-secret' + chr(0xbb) + '}',
+    ], ids=["hex-brackets", "uni-brackets", "uni-sentinel", "literal-sentinel"])
+    def test_prefilter_fires_on_every_scanner_visible_spelling(self, body: str):
+        from tools.file_tools_write_guards import sentinel_form_present
+        assert sentinel_form_present(body), f"prefilter skipped scanner-visible form: {body!r}"
+
+    def test_prefilter_still_skips_clean_text(self):
+        from tools.file_tools_write_guards import sentinel_form_present
+        assert not sentinel_form_present('x = "\\x41lower"  # an A escape, no marker\n')
+
+    def test_escaped_bracket_sentinel_write_is_refused_end_to_end(self, tmp_path: Path):
+        p = tmp_path / "client.py"
+        res = _write(p, 'cfg = {"Authorization: \\x5BREDACTED\\x5d"}\n')
+        assert res.get("error") and "write refused" in res["error"], (
+            "escaped sentinel spelling evaded the chokepoint: " + repr(res))
+        assert not p.exists(), "refused write still landed bytes"
+
+
+class TestR3RevEContextDomainCounts:
+    """D-F03 (rev E): previous lines are counted in the SAME auth-hit domain, so a
+    sentinel MOVING from prose onto an Authorization line is a NEW hit, while an
+    existing auth-context sentinel round-trips quiet and an extra copy is caught."""
+
+    def test_sentinel_moved_from_prose_onto_auth_line_is_refused(self):
+        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        previous = _SENT + "\n# the marker left over from old docs\n"
+        content = '"Authorization":\n    "' + _SENT + '"\n'
+        assert sentinel_writeback_blocker("/any/path", previous, content) is not None
+
+    def test_second_copy_of_existing_sentinel_line_is_refused(self):
+        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        previous = _SENTINEL_AUTH_LINE + "\n"
+        content = _SENTINEL_AUTH_LINE + "\n" + _SENTINEL_AUTH_LINE + "\n"
+        assert sentinel_writeback_blocker("/any/path", previous, content) is not None
+
+    def test_auth_context_round_trip_stays_quiet(self):
+        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        # The predates-the-gate exemption must survive the domain change (no lockout).
+        previous = _SENTINEL_AUTH_LINE + "\ndef main():\n    return 1\n"
+        content = _SENTINEL_AUTH_LINE + "\ndef main():\n    return 2\n"
+        assert sentinel_writeback_blocker("/any/path", previous, content) is None
+
+
+class TestR3RevEHostSnapshotNeverBlocks:
+    """D-F04 (rev E): the host snapshot read may never HANG the write path — a FIFO
+    must be opted out by type before the open, with O_NONBLOCK as the race backstop."""
+
+    def test_fifo_snapshot_returns_none_without_blocking(self, tmp_path: Path):
+        import os as _os
+        import time as _time
+        from tools.file_tools_write_guards import _plain_text_or_none
+        if not hasattr(_os, "mkfifo"):
+            pytest.skip("platform without mkfifo")
+        fifo = tmp_path / "pipe.fifo"
+        _os.mkfifo(str(fifo))
+        t0 = _time.monotonic()
+        assert _plain_text_or_none(str(fifo)) is None
+        assert _time.monotonic() - t0 < 2.0, "FIFO snapshot blocked the read path"

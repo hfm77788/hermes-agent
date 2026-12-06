@@ -1565,10 +1565,6 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         _auth_gate_wanted = sentinel_form_present(content)
         has_bom, pre_content, original_ending = self._probe_write_target(
             path, pre_content, want_pre or _auth_gate_wanted)
-        if _auth_gate_wanted:
-            _blocked = sentinel_writeback_blocker(path, pre_content, content)
-            if _blocked:
-                return WriteResult(error=_blocked)
         if ext == ".json":
             refused = _refuse_introduced_json_constant(path, content, pre_content)
             if refused is not None:
@@ -1579,6 +1575,13 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
             content = _normalize_line_endings(content, "\r\n")
         if has_bom and not _has_bom(content):
             content = _UTF8_BOM + content
+        # Rev E (D round, unverified note): the refusal judges the content AFTER the
+        # CRLF/BOM normalization — the exact string that becomes the landed bytes — so
+        # "judged bytes == written bytes" is structural, not argued.
+        if _auth_gate_wanted:
+            _blocked = sentinel_writeback_blocker(path, pre_content, content)
+            if _blocked:
+                return WriteResult(error=_blocked)
         # ``dirs_created`` means "parent dirs ensured" (mkdir -p is folded into
         # _atomic_write; its failure surfaces as the atomic-write error below).
         dirs_created = bool(os.path.dirname(path))

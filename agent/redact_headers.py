@@ -269,50 +269,38 @@ def redact_cookie_assignments(text: str, mask) -> str:
 _AUTH_SCHEME_WORDS = frozenset({"bearer", "basic", "bot", "token", "digest",
                                    "negotiate", "ntlm", "oauth"})
 
-# R2 exemption, REV D (gov review C round, F02). Rev C cut the loosest classes but kept
-# convention shapes (SCREAMING_SNAKE env names, placeholder-word chains, x/dot fillers,
-# self-declaring words) and a FIRST-CHARACTER check on reference punctuation. The C round
-# showed both still fail the "cannot credibly be real secret material" bar: the RFC bearer
-# alphabet includes upper case, digits and underscore, so an opaque real token CAN wear an
-# env-name shape; self-hosted credentials ignore vendor formats; weak-but-real credentials
-# exist in every shape; and a value merely STARTING with $ < { % is not proven to be an
-# interpolation. The exemption therefore shrinks to COMPLETE reference/interpolation
-# syntax: whole-string matches whose closing form is structurally required — an opaque
-# credential cannot legally contain these delimiters, so full-form (not first-char)
-# matching is what carries the guarantee. Every convention class is gone: YOUR_TOKEN,
-# MY_SECRET, xxxx and placeholder word chains now mask on every channel (the safe side;
-# the pre-write sentinel gate keeps their files editable via targeted patches, and the
-# F05-compliant refusal message routes values to their origin).
-_REF_DOLLAR_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^{}$]*)?\}|\$[A-Za-z_][A-Za-z0-9_]*")
+# R2 exemption, REV E (gov review D round, D-F01). Rev D shrank the exemption to COMPLETE
+# reference syntax but kept three concessions that still widen the domain past what the
+# syntax can PROVE: a `${VAR:-def}` default clause CARRIES payload bytes (a real secret can
+# sit in `def` — the D round confirmed a synthetic secret in a default branch was exempted),
+# punctuation tolerated after the closing delimiter is unexplained payload, and pre-stripping
+# a leading backslash lets a value that is not itself reference syntax claim the exemption by
+# analogy. The structural guarantee holds ONLY for bytes that are pure sigil/delimiter plus a
+# name, so the exemption is now every-byte-explained-by-syntax: a whole-string fullmatch of
+# one of the four closed reference patterns, no default clause, no trailing tolerance, no
+# backslash pre-strip. Anything else — including `${VAR:-secret}` and `\${VAR}` doc forms —
+# masks on the code-file read channel (the safe side; the pre-write sentinel gate keeps those
+# files editable via targeted patches and the F05 refusal text routes values to their origin).
+_REF_DOLLAR_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*")
 _REF_BRACE_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*(?:[.\-][A-Za-z_][A-Za-z0-9_]*)*(?:\[\d+\])?\}")
 _REF_ANGLE_RE = re.compile(r"<[A-Za-z_][A-Za-z0-9_]*(?:[ .:\-][A-Za-z_][A-Za-z0-9_]*)*>")
 _REF_PERCENT_RE = re.compile(r"%\([A-Za-z_][A-Za-z0-9_]*\)[sd]|%[sd]")
 
 
 def _auth_shape_is_placeholder(value: str) -> bool:
-    """True only for values that ARE complete reference/interpolation syntax (rev D, F02).
+    """True only when EVERY byte of the value is closed reference/interpolation syntax
+    (rev E, D-F01).
 
-    Full-form by design: ``$3cret!``, ``<x`` or ``{unclosed`` wear reference PUNCTUATION at
-    the first character without being references, and a real credential can hold those
-    bytes — they mask. Trailing prose punctuation (comma, semicolon, quote, period after a
-    closed reference) is tolerated ONLY after the closing delimiter, never inside it."""
-    probe = value[1:] if value[:2] == "\\$" else value
-    probe = probe.strip()
+    Strict fullmatch, nothing else: a default clause (``${VAR:-def}``) carries payload
+    bytes that may BE the secret, punctuation tolerated after the closing delimiter is
+    payload the syntax never explains, and a pre-stripped backslash (``\\${VAR}``) lets a
+    non-reference value borrow the guarantee by analogy. The reference NAMES themselves are
+    what the structural argument proves credential-free — anything beyond them masks."""
+    probe = value.strip()
     if not probe:
         return False
-    # A reference's own closing delimiter must survive the strip: trim only separators and
-    # quotes that FOLLOW the closed form, never inside it.
-    for regex in (_REF_DOLLAR_RE, _REF_BRACE_RE, _REF_ANGLE_RE, _REF_PERCENT_RE):
-        if regex.fullmatch(probe):
-            return True
-    tail = re.match(r"^(.*?)([\"'`,;]*)$", probe)
-    core = tail.group(1) if tail else probe
-    for regex in (_REF_DOLLAR_RE, _REF_BRACE_RE, _REF_ANGLE_RE, _REF_PERCENT_RE):
-        if regex.fullmatch(core):
-            return True
-    # dict-access / template suffixes inside quotes: {"Authorization: Bearer "+tok} style
-    # never reaches here as an Authorization VALUE; nothing else is exempt.
-    return False
+    return any(regex.fullmatch(probe) for regex in
+               (_REF_DOLLAR_RE, _REF_BRACE_RE, _REF_ANGLE_RE, _REF_PERCENT_RE))
 
 
 def _already_masked_auth_value(value: str, following: str) -> bool:
