@@ -10,6 +10,7 @@ deny), ``_check_binary_document_write``, ``_check_protected_instruction_write``
 whole-file overwrite of content this task never saw or that changed since.
 """
 
+import bisect
 import fnmatch
 import os
 import re
@@ -707,8 +708,8 @@ def sentinel_form_present(text: str) -> bool:
     if any(_SENTINEL_FORMS_RE.search(line) for line in c_lines):
         return True
     if "\\u" in text or "\\x" in text:
-        return any(_SENTINEL_FORMS_RE.search(text)
-                   for _src, text in _line_escape_variants(c_lines))
+        return any(_SENTINEL_FORMS_RE.search(expanded)
+                   for _src, expanded in _line_escape_variants(text))
     return False
 
 
@@ -767,14 +768,47 @@ def _plain_text_or_none(path: str, max_bytes: int = _MAX_SNAPSHOT_BYTES) -> str 
 _HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
-# Every character str.splitlines treats as a line break — needed to spot a decoded
-# text ENDING on one (rev F, F-F01: the record that break still opens must survive).
-_LINE_TERMINATORS = "\n\r\x0b\x1c\x1d\x1e\x85\u2028\u2029\f"
+# Every physical line break str.splitlines honors, captured so a rewrite can rebuild a
+# stream WITHOUT forking the boundary convention. \r\n is one alternative so a CR at the
+# end of one chunk plus the LF of the next merges into a SINGLE break (rev H, G-F01)
+# while a decoded LF beside the source LF stays TWO breaks (the real blank rev G kept).
+_LINE_BREAK_RE = re.compile(r"(\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029])")
 
 
-def _line_escape_variants(lines: list[str]) -> list[tuple[int, str]]:
-    """Decode literal \\uXXXX / \\xHH sequences per line and flatten into
-    (source_line_number, physical_text) records (rev F, E-F01; rev G, F-F01/F-F02).
+def _split_lines_with_terminators(text: str) -> list[tuple[str, str]]:
+    """[(line_text, terminator), ...] covering EVERY character of text; the boundary
+    set is EXACTLY str.splitlines (terminator '' only on an unterminated final line).
+    The texts alone equal ``text.splitlines()`` — the equivalence rev H tests assert
+    per adversarial payload (G-F01: the record model must BE the landed-bytes split,
+    not a per-line approximation of it)."""
+    if not text:
+        return []
+    parts = _LINE_BREAK_RE.split(text)
+    pairs: list[tuple[str, str]] = []
+    for i in range(0, len(parts) - 1, 2):
+        pairs.append((parts[i], parts[i + 1]))
+    if parts[-1]:
+        pairs.append((parts[-1], ""))
+    return pairs
+
+
+def _decode_escape_line(text: str) -> str:
+    """Expand literal \\xHH / \\uXXXX in ONE physical line; undecodable or non-matching
+    escapes keep the original characters (never fabricate a hit from broken text)."""
+    if "\\u" not in text and "\\x" not in text:
+        return text
+    try:
+        dec = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+        dec = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), dec)
+    except ValueError:
+        return text
+    return dec
+
+
+def _line_escape_variants(content: str) -> list[tuple[int, str]]:
+    """Decode literal \\uXXXX / \\xHH sequences and return the PHYSICAL-LINE records of
+    the fully expanded stream as (source_line_number, physical_text) pairs (rev F,
+    E-F01; rev G, F-F01/F-F02; rev H, G-F01).
 
     A sentinel written as ``\\u00abredacted\\u00bb`` in a payload is the SAME shape on
     disk once string escapes expand, so both spellings must be scanned. Rev E kept the
@@ -782,35 +816,44 @@ def _line_escape_variants(lines: list[str]) -> list[tuple[int, str]]:
     caller then indexed a re-split of the joined text with numbers from this short list —
     two numbering spaces disagreed, miscounting and raising IndexError at the chokepoint.
 
-    Rev F flattened, but split each decoded line with ``str.splitlines`` only. That
-    drops the EMPTY record a decoded line-final break still opens (F-F01): a source
-    line ending in ``\\x0a`` lands in the final bytes as TWO consecutive breaks (the
-    decoded one plus the source line's own newline), i.e. a real blank line between the
-    header and the next source line. Collapsing it pulled the next source line directly
-    under a suspended Authorization header and FABRICATED a refusal the byte stream does
-    not warrant (isolated counterexample: rev-D/E saw no hit, rev-F reported a new one).
-    So: when the decoded text ends on a line break, one empty record is appended —
-    exactly what splitting ``dec + "\\n"`` would yield for this source line's bytes.
+    Rev F flattened but split each decoded line in ISOLATION, dropping the EMPTY record
+    a decoded line-final break opens next to the source line's own newline (F-F01): the
+    bytes hold a real blank line between header and next source line; collapsing it
+    pulled that line under a suspended Authorization header and FABRICATED a refusal.
+    Rev G patched that per line: append "" whenever a decoded line ends on a break. That
+    is STILL wrong for a decoded CR (G-F01 blocker): ``...\\x0d`` plus the source LF is
+    ONE CRLF break in the landed bytes, yet the per-line rule minted a second, empty
+    record between the suspended header and its real continuation line — the empty reset
+    the continuation chain and a polluted write passed (reviewer's isolated reproduction:
+    truth records 2, model records 3, hits [] where the bytes warrant [2]).
 
-    Each record also carries the SOURCE line number it expanded from (F-F02): the raw
-    and decoded spelling domains share one reporting space now, a hit in either is
-    reported by the real file line, and two domains hitting the same line dedupe onto
-    one number instead of colliding as raw within-domain integers.
-    Undecodable escapes keep the original line (never fabricate a hit from broken text)."""
+    Rev H therefore stops approximating per line: each source physical line keeps its OWN
+    terminator, its escapes expand, the chunks are joined back into the stream the write
+    lands, and the stream is split ONCE with the same boundary rules (``_LINE_BREAK_RE``
+    merges a straddling CR+LF into one break by construction). Each record maps to the
+    source line holding its START offset, so reports name real file lines (F-F02): a
+    decoded LF + source LF still yields the blank record rev G needed, while decoded CR +
+    source LF now yields exactly the single CRLF boundary the bytes hold."""
+    chunks: list[tuple[int, str]] = [
+        (number, _decode_escape_line(text) + term)
+        for number, (text, term) in enumerate(_split_lines_with_terminators(content), 1)
+    ]
+    if not chunks:
+        return []
+    ends: list[int] = []
+    pos = 0
+    for _number, chunk in chunks:
+        pos += len(chunk)
+        ends.append(pos)
+    stream = "".join(chunk for _number, chunk in chunks)
     out: list[tuple[int, str]] = []
-    for number, line in enumerate(lines, 1):
-        if "\\u" not in line and "\\x" not in line:
-            out.append((number, line))
-            continue
-        try:
-            dec = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), line)
-            dec = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), dec)
-        except ValueError:
-            dec = line
-        segs = dec.splitlines()
-        if dec and dec[-1] in _LINE_TERMINATORS:
-            segs.append("")
-        out.extend((number, seg) for seg in segs)
+    cursor = 0
+    for text, term in _split_lines_with_terminators(stream):
+        idx = bisect.bisect_right(ends, cursor)
+        if idx >= len(chunks):
+            idx = len(chunks) - 1
+        out.append((chunks[idx][0], text))
+        cursor += len(text) + len(term)
     return out
 
 
@@ -824,7 +867,8 @@ def _mask_scan_variants(content: str, previous: str | None):
     variants = [([(n, t) for n, t in enumerate(c_lines, 1)],
                  [(n, t) for n, t in enumerate(p_lines, 1)])]
     if "\\u" in content or "\\x" in content or "\\u" in (previous or "") or "\\x" in (previous or ""):
-        variants.append((_line_escape_variants(c_lines), _line_escape_variants(p_lines)))
+        variants.append((_line_escape_variants(content),
+                         _line_escape_variants(previous or "")))
     return variants
 
 

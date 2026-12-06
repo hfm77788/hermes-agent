@@ -231,7 +231,10 @@ class TestR3RevEContextDomainCounts:
         # this case red with AttributeError (rev-E's _masked_auth_hits took a joined str,
         # rev-F takes a list) — a signature artifact, not behavioral evidence. Any
         # cross-tree differential must record each red's actual failure type and count
-        # only AssertionError/IndexError-style outcomes as behavior.
+        # only AssertionError/IndexError-style outcomes as behavior. Rev H (G-F02) adds
+        # the second half of that rule: a case asserting the PRIVATE RECORD SHAPE is
+        # structure, not behavior, even when it fails with AssertionError — such cases
+        # live in TestR3RevHStructuralRecordContract and classify as STRUCTURAL there.
         from collections import Counter
         from tools.file_tools_write_guards import (
             _SENTINEL_FORMS_RE, _masked_auth_hits, sentinel_writeback_blocker)
@@ -363,10 +366,23 @@ class TestR3RevFLineModelParity:
         from tools.file_tools_write_guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines, _line_escape_variants)
         raw_line = '    "Authorization":\\x0d\\u00abredacted-secret\\u00bb'
-        decoded = _line_escape_variants([raw_line])
+        decoded = _line_escape_variants(raw_line)
         assert len(decoded) == 2, f"decoded CR must split: {len(decoded)} entries"
         hits = _newly_landed_mask_lines(raw_line + "\n", "", _SENTINEL_FORMS_RE)
         assert hits, "decoded-CR continuation lost by the unified line model"
+
+    def test_blank_record_does_not_fabricate_a_hit(self):
+        # G-F02 split: the record-tuple SHAPE assertion now lives in
+        # TestR3RevHStructuralRecordContract (a private-API structure contract, never
+        # evidence of a behavioral differential in cross-tree runs). This case keeps the
+        # BEHAVIORAL half: the F-F01 blank record must not fabricate a hit, and the
+        # decoded LF + source LF pair must read as a real blank line.
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines)
+        hdr_break = '    "Authorization":\\x0a'
+        sent_line = '    "\\u00abredacted-secret\\u00bb"'
+        content = hdr_break + "\n" + sent_line + "\n"
+        assert _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE) == []
 
 
 class TestR3RevGLineBoundaries:
@@ -383,13 +399,9 @@ class TestR3RevGLineBoundaries:
     _IN_LINE = ('    "Authorization":\\x0a"\\u00abredacted-secret\\u00bb"'
                 )  # break mid-line: continuation inside ONE source line
 
-    def test_records_carry_source_positions_and_keep_the_opened_empty(self):
-        from tools.file_tools_write_guards import _line_escape_variants
-        assert _line_escape_variants([self._HDR_BREAK, self._SENT_LINE]) == [
-            (1, '    "Authorization":'), (1, ""), (2, '    "«redacted-secret»"')]
-        # double trailing break: BOTH empty records survive (bytes hold both blank lines)
-        assert _line_escape_variants([self._HDR_BREAK + "\\x0a"]) == [
-            (1, '    "Authorization":'), (1, ""), (1, "")]
+    # (G-F02) the record-tuple shape assertions moved to
+    # TestR3RevHStructuralRecordContract; this class keeps only BEHAVIORAL cases so a
+    # cross-tree differential of these names means behavior, not private-API structure.
 
     def test_trailing_decoded_break_does_not_fabricate_a_hit(self):
         # The reviewer's counterexample: rev-F's collapsed model pulled the sentinel
@@ -452,3 +464,166 @@ class TestR3RevGLineBoundaries:
         assert msg, "mixed-domain payload must be refused"
         shown = {int(x) for x in __import__("re").findall(r"\d+", msg.split(" would put")[0])}
         assert shown == {1, 3}, f"report must name source lines only: {msg[:200]}"
+
+
+class TestR3RevHStructuralRecordContract:
+    """G-F02 (rev H): the record-tuple SHAPE assertions against the private model are a
+    STRUCTURE CONTRACT, not behavioral evidence. Rev F->G differential counting mixed them
+    into the AssertionError->behavior bucket (F-F04/G-F02); they live here now, clearly
+    named, so a cross-tree run can classify a red from THIS class as structural churn and
+    never as a business differential. The behavioral counterparts stay in
+    TestR3RevFLineModelParity / TestR3RevGLineBoundaries / TestR3RevHLineBoundaryEquivalence.
+
+    Rev H model shape contract: input is the WHOLE content string (not a pre-split list);
+    records are (source_line_number, physical_text); the record list is EXACTLY
+    str.splitlines of the fully expanded byte stream — no per-line approximation, and no
+    phantom tail record a line-final break opens when nothing follows it (rev G minted
+    one; a landed 'A\\n' holds one line, and an end-of-stream empty can never hold a mask
+    or continue a header, so dropping it loses no refusal)."""
+
+    _HDR_BREAK = '    "Authorization":\\x0a'
+    _SENT_LINE = '    "\\u00abredacted-secret\\u00bb"'
+
+    def test_decoded_lf_break_keeps_the_opened_blank(self):
+        from tools.file_tools_write_guards import _line_escape_variants
+        assert _line_escape_variants(
+            self._HDR_BREAK + "\n" + self._SENT_LINE + "\n") == [
+            (1, '    "Authorization":'), (1, ""), (2, '    "«redacted-secret»"')]
+
+    def test_double_trailing_decoded_break_keeps_both_blanks(self):
+        # decoded LF + decoded LF + source LF = THREE breaks in the landed stream: the
+        # content line plus TWO blank records, all under source line 1.
+        from tools.file_tools_write_guards import _line_escape_variants
+        assert _line_escape_variants(self._HDR_BREAK + "\\x0a" + "\n") == [
+            (1, '    "Authorization":'), (1, ""), (1, "")]
+
+    def test_line_final_break_at_end_of_stream_opens_no_record(self):
+        # rev H contract (intentional rev-G change): 'X\\x0d' with no following text
+        # landed holds NO second line, so no phantom empty record; splitlines agrees.
+        from tools.file_tools_write_guards import _line_escape_variants
+        assert _line_escape_variants("A\\x0d") == [(1, "A")]
+
+    def test_cr_plus_lf_from_separate_chunks_merges_to_one_boundary(self):
+        # source CR terminator then a line whose decoded LF lands at offset 0: THAT CR
+        # and LF ARE one CRLF (no blank from the merge). The decoded CR inside chunk 1 is
+        # a separate boundary before it, so the stream holds A, blank, B — splitlines
+        # agrees, and the merged-boundary record maps to its own source line (G-F01
+        # failure family, straddling shape).
+        from tools.file_tools_write_guards import _line_escape_variants
+        assert _line_escape_variants("A\\x0d\r\\x0aB\n") == [
+            (1, "A"), (1, ""), (2, "B")]
+
+
+class TestR3RevHLineBoundaryEquivalence:
+    """G-F01 (blocker, rev H): the decode model must BE the landed byte stream split,
+    across every break spelling and every terminator mix — an independently expanded
+    stream's str.splitlines is the test-side oracle (the naive replacement below never
+    calls production helpers). Plus the source-line mapping table, the refusal
+    reproductions, and the G-F03 previous-side coverage (line-final + straddling CRLF
+    payloads, not only the in-line shape rev G used)."""
+
+    _CH = {"LF": "\n", "CR": "\r", "CRLF": "\r\n", "NEL": "\x85", "LS": "\u2028",
+           "PS": "\u2029", "VT": "\x0b", "FF": "\x0c", "FS": "\x1c"}
+    _B = chr(92)  # backslash, assembled at runtime (P-22 display-safety)
+    _ESC = {"LF": _B + "x0a", "CR": _B + "x0d", "CRLF": _B + "x0d" + _B + "x0a",
+            "NEL": _B + "x85", "LS": _B + "u2028", "PS": _B + "u2029",
+            "VT": _B + "x0b", "FF": _B + "x0c", "FS": _B + "x1c"}
+
+    @staticmethod
+    def _expand(line: str) -> str:
+        # test-side oracle decoder: literal \\xHH / \\uXXXX -> character, same vocab the
+        # payloads below use, implemented WITHOUT the production helpers on purpose.
+        out, i = [], 0
+        while i < len(line):
+            if line[i] == "\\" and i + 1 < len(line) and line[i + 1] in "xu":
+                n = 2 if line[i + 1] == "x" else 4
+                try:
+                    out.append(chr(int(line[i + 2:i + 2 + n], 16)))
+                    i += 2 + n
+                    continue
+                except ValueError:
+                    pass
+            out.append(line[i])
+            i += 1
+        return "".join(out)
+
+    def test_stream_equivalence_battery(self):
+        # For every pair of decoded break kinds and every source terminator mix, the
+        # model's record texts equal str.splitlines of the independently expanded stream.
+        import itertools
+        from tools.file_tools_write_guards import _line_escape_variants
+        terminators = {"LF": "\n", "CRLF": "\r\n", "CR": "\r", "NONE": ""}
+        checked = 0
+        for (k1, k2), (t1n, t1) in itertools.product(
+                itertools.product(self._ESC, repeat=2), terminators.items()):
+            line1 = '"h":' + self._ESC[k1] + "tail"
+            line2 = '"v":' + self._ESC[k2] + "tail"
+            content = line1 + t1 + line2 + t1
+            stream = self._expand(line1) + t1 + self._expand(line2) + t1
+            got = [text for _src, text in _line_escape_variants(content)]
+            assert got == stream.splitlines(), (
+                f"k1={k1} k2={k2} term={t1n}: model {got!r} != split "
+                f"{stream.splitlines()!r}")
+            checked += 1
+        assert checked == 9 * 9 * 4, f"battery truncated: {checked}"
+
+    def test_source_line_mapping_explicit_table(self):
+        # Hand-computed (source number, text) pairs for the boundary shapes that broke
+        # the earlier revisions: blank opened INSIDE chunk 1 stays line 1; the line
+        # after a merged CR+LF starts at chunk 2 and maps to 2; the straddling case
+        # merges across the chunk join.
+        from tools.file_tools_write_guards import _line_escape_variants
+        hdr, sent = TestR3RevHStructuralRecordContract._HDR_BREAK, \
+            TestR3RevHStructuralRecordContract._SENT_LINE
+        assert _line_escape_variants(hdr + "\n" + sent + "\n") == [
+            (1, '    "Authorization":'), (1, ""), (2, '    "«redacted-secret»"')]
+        assert _line_escape_variants('    "Authorization":\\x0d' + "\n" + sent + "\n") == [
+            (1, '    "Authorization":'), (2, '    "«redacted-secret»"')]
+        assert _line_escape_variants('A\r' + '\\x0aB\n' + "C\n") == [
+            (1, "A"), (2, "B"), (3, "C")]
+        assert _line_escape_variants('X\\x0a\\x0a\nY\n') == [
+            (1, "X"), (1, ""), (1, ""), (2, "Y")]
+
+    def test_decoded_cr_before_source_lf_is_one_crlf_and_refuses(self, tmp_path: Path):
+        # The G-F01 blocker reproduction (reviewer's isolated case): header line ends on
+        # a decoded CR, source LF follows — landed bytes are ONE CRLF break, the sentinel
+        # line is a REAL continuation of the suspended header and MUST be refused at line 2.
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines, _line_escape_variants,
+            sentinel_writeback_blocker)
+        hdr = '    "Authorization":\\x0d'
+        sent = TestR3RevHStructuralRecordContract._SENT_LINE
+        content = hdr + "\n" + sent + "\n"
+        assert [text for _src, text in _line_escape_variants(content)] == \
+            ('    "Authorization":\n' + '    "«redacted-secret»"\n').splitlines()
+        hits = _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE)
+        assert hits == [2], f"CRLF continuation not refused (G-F01): {hits}"
+        assert sentinel_writeback_blocker("/any/path", "", content) is not None
+        # no fabricated blank: exactly the two records the landed stream holds
+        assert len(_line_escape_variants(content)) == 2
+
+    def test_crlf_continuation_end_to_end_reports_source_line(self, tmp_path: Path):
+        p = tmp_path / "client.py"
+        content = ('    "Authorization":\\x0d\n'
+                   '    "' + chr(92) + 'u00abredacted-secret' + chr(92) + 'u00bb"\n')
+        res = _write(p, content)
+        assert res.get("error") and "write refused" in res["error"], repr(res)
+        assert "line 2 would put" in res["error"], res["error"][:220]
+        assert not p.exists(), "refused CRLF-continuation write still landed bytes"
+
+    def test_previous_side_line_final_break_payload_round_trips_quiet(self):
+        # G-F03 coverage: previous side with the line-final decoded-LF blank shape (rev G
+        # only exercised the in-line shape). The blank separates header from sentinel in
+        # BOTH models, so there is no hit anywhere and the exemption stays quiet — and a
+        # payload that DOES hit (CRLF shape) round-trips quiet too while one more copy
+        # of it is caught.
+        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        quiet = ('    "Authorization":\\x0a\n'
+                 '    "' + chr(92) + 'u00abredacted-secret' + chr(92) + 'u00bb"\n')
+        assert sentinel_writeback_blocker("/any/path", quiet, quiet) is None
+        hit = ('    "Authorization":\\x0d\n'
+               '    "' + chr(92) + 'u00abredacted-secret' + chr(92) + 'u00bb"\n')
+        assert sentinel_writeback_blocker("/any/path", hit, hit) is None, (
+            "existing CRLF-continuation sentinel line must stay exempt")
+        assert sentinel_writeback_blocker("/any/path", hit, hit + hit) is not None, (
+            "one MORE CRLF-continuation copy must be refused")
