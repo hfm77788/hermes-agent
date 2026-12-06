@@ -37,7 +37,7 @@ from tools.file_tools_write_guards import (
     _READ_DEDUP_STATUS_MESSAGE, _check_approval_required_write, _check_binary_document_write,
     _check_cross_profile_path, _check_protected_instruction_write, _check_sensitive_path,
     _is_internal_file_tool_content, _stale_overwrite_blocker, _stale_write_refusal,
-    _plain_text_or_none, sentinel_writeback_blocker, star_contamination_warning)
+    _plain_text_or_none, star_contamination_warning)
 from tools.file_tools_read_tracking import (
     _bump_consecutive, _cap_read_tracker_data, _carry_full_write_baselines, _check_file_staleness,
     _check_not_found_cache, _dedup_lookup, _known_full_content_sha256,
@@ -988,11 +988,11 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             _ops = _get_file_ops(task_id)
             _target = _resolved or path
             _star_before = _ops_text(_ops, _target)
-            # R3 rev C (gov t_53ef344a F05/F06): a NEW redaction sentinel landing on an
-            # Authorization line is a copied read view — refused HERE, before any write.
-            _sentinel = sentinel_writeback_blocker(_target, _star_before, content)
-            if _sentinel:
-                return tool_error(_sentinel)
+            # R3 rev D (gov review C, F06): the sentinel refusal now lives at the ONE choke
+            # point every writer passes — ShellFileOperations.write_file judges the FINAL
+            # bytes against the disk baseline there, so this layer keeps only the snapshot
+            # for the bare-star notice (judging payloads here would wrongly block patches
+            # that merely REMOVE pollution).
             result = _ops.write_file(_target, content)
             result_dict = result.to_dict()
             if not result_dict.get("error"):
@@ -1095,18 +1095,14 @@ def patch_tool(mode: str = "replace", path: str | None = None, old_string: str |
             # Whole-file knowledge held BEFORE the patch reads, under the same locks. Like
             # every baseline check it stats the host path, so a sandbox path carries nothing.
             _known = _known_full_content_sha256(_path_to_resolved.values(), task_id)
-            # R3 rev C: snapshot the pre-write text of content targets THROUGH the ops
-            # backend (F04), and refuse the patch before applying if its payload would
-            # newly land redaction sentinels on Authorization lines (F06).
+            # R3 rev D (gov review C, F06): snapshot only — the sentinel refusal moved to
+            # the final-bytes choke point in ShellFileOperations.write_file, which sees the
+            # ASSEMBLED result of every hunk (rev C judged raw payloads and both missed
+            # cross-fragment pollution and blocked legitimate pollution-removal patches).
             _star_before = {}
-            _r3_payload = new_string if mode == "replace" else (patch or "")
             for _p in _content_write_paths:
                 _star_r = _path_to_resolved.get(_p) or _p
                 _star_before[_star_r] = _ops_text(file_ops, _star_r)
-                _sentinel = sentinel_writeback_blocker(_star_r, _star_before[_star_r],
-                                                       _r3_payload or "")
-                if _sentinel:
-                    return tool_error(_sentinel)
 
             # Hand the shell layer the RESOLVED targets so both layers agree on
             # which file is edited even when the shell's cwd differs.

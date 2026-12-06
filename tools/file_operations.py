@@ -1555,7 +1555,20 @@ class ShellFileOperations(LintMixin, SearchMixin, FileOperations):
         # Pre-content is read only for extensions in the UNION of in-process lint and
         # LSP coverage (keeps the hot path fast for binaries).
         want_pre = ext in LINTERS_INPROC or self._lsp_handles_extension(ext)
-        has_bom, pre_content, original_ending = self._probe_write_target(path, pre_content, want_pre)
+        # R3 rev D (gov t_53ef344a, review C F06): the sentinel writeback gate belongs at
+        # THIS choke point — every writer (write_file tool, replace-mode patch, V4A hunks,
+        # direct callers) reduces to exactly these final bytes against the disk baseline,
+        # so multi-fragment assembly, local-move and escaped spellings cannot dodge it by
+        # being judged per-fragment upstream. The cheap substring prefilter keeps ordinary
+        # writes off the extra read; when it fires, the probe also fetches pre-content.
+        from tools.file_tools_write_guards import sentinel_form_present, sentinel_writeback_blocker
+        _auth_gate_wanted = sentinel_form_present(content)
+        has_bom, pre_content, original_ending = self._probe_write_target(
+            path, pre_content, want_pre or _auth_gate_wanted)
+        if _auth_gate_wanted:
+            _blocked = sentinel_writeback_blocker(path, pre_content, content)
+            if _blocked:
+                return WriteResult(error=_blocked)
         if ext == ".json":
             refused = _refuse_introduced_json_constant(path, content, pre_content)
             if refused is not None:

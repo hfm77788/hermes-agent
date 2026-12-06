@@ -14,6 +14,7 @@ import fnmatch
 import os
 import re
 import unicodedata
+from collections import Counter
 from pathlib import Path
 
 from agent.file_safety import deny_key, get_nt_namespace_error
@@ -688,30 +689,115 @@ _MAX_ALERT_LINES = 5
 _MAX_SNAPSHOT_BYTES = 1_000_000
 
 
+def sentinel_form_present(text: str) -> bool:
+    """Cheap substring prefilter for the write chokepoint (rev D, F06): True when the
+    text carries any sentinel marker spelling, literal or backslash-escaped. This only
+    decides WHETHER to run the full judgment — ``sentinel_writeback_blocker`` does that,
+    so an over-inclusive prefilter is harmless and an under-inclusive one is not."""
+    if "\u00abredacted" in text or "[REDACTED" in text:
+        return True
+    low = text.lower()
+    return "\\u00abredacted" in low or "\\xabredacted" in low
+
+
 def _plain_text_or_none(path: str, max_bytes: int = _MAX_SNAPSHOT_BYTES) -> str | None:
     """Current text content of a HOST path; None when absent, not a regular file, too
     large or not UTF-8 text.
 
-    F04 (rev C): a single stat first — only a bounded regular file is opened (a FIFO or
-    device must never block or balloon this thread), and reads past the cap opt out. The
-    file-tool callers read through the file_ops backend instead; this direct helper stays
-    for the pure-contract surface and must fail soft exactly the same way: it may never
-    make the write itself fail.
+    F04 (rev D): the size bound is enforced by the READ, not by a stat that raced ahead of
+    it: open with O_NOFOLLOW, ``fstat`` the SAME fd (no stat→open swap window), then read
+    at most ``max_bytes + 1`` bytes — a file past the cap opts out without ever being
+    fully read. The file-tool callers read through the file_ops backend instead; this
+    direct helper stays for the pure-contract surface and must fail soft exactly the same
+    way: it may never make the write itself fail.
     """
     import stat as _stat
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = None
     try:
-        st = os.stat(path)
-        if not _stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        fd = os.open(path, flags | nofollow)
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
             return None
-        raw = Path(path).read_bytes()
+        raw = b""
+        while len(raw) <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - len(raw)))
+            if not chunk:
+                break
+            raw += chunk
+        if len(raw) > max_bytes:
+            return None
     except OSError:
         return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if b"\x00" in raw:
         return None
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+_HEX_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _line_escape_variants(lines: list[str]) -> list[str]:
+    """Same line count with literal \\uXXXX / \\xHH sequences decoded (rev D, F06): a
+    sentinel written as ``\\u00abredacted\\u00bb`` in a patch payload is the SAME shape on
+    disk once JSON/python string escapes are expanded, so both spellings must be scanned.
+    Undecodable bytes keep the original line (never fabricate a hit from broken escapes)."""
+    out: list[str] = []
+    for line in lines:
+        if "\\u" not in line and "\\x" not in line:
+            out.append(line)
+            continue
+        try:
+            dec = _HEX_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), line)
+            dec = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), dec)
+        except ValueError:
+            dec = line
+        out.append(dec)
+    return out
+
+
+def _mask_scan_variants(content: str, previous: str | None) -> list[tuple[list[str], list[str]]]:
+    """(content_lines, previous_lines) pairs for every spelling the masks can wear:
+    as written, and with escape sequences expanded. Both sides of each pair are
+    expanded in the same space so counts compare apples to apples."""
+    c_lines = content.splitlines()
+    p_lines = (previous or "").splitlines()
+    variants = [(c_lines, p_lines)]
+    if "\\u" in content or "\\x" in content or "\\u" in (previous or "") or "\\x" in (previous or ""):
+        variants.append((_line_escape_variants(c_lines), _line_escape_variants(p_lines)))
+    return variants
+
+
+def _newly_landed_mask_lines(content: str, previous: str | None,
+                            forms_re) -> list[int]:
+    """1-based lines whose mask form this write would NEWLY introduce, by occurrence
+    count, not by set membership (rev D, F07).
+
+    A set cannot tell "the existing polluted line stayed" (quiet: the file predates this
+    gate and round-trips must not lock it) from "one MORE copy of that exact line landed"
+    (must be caught). Counter ranks do: the k-th occurrence of a hit line is new only when
+    k exceeds how often that line already sat on disk."""
+    new: dict[int, str] = {}
+    for c_lines, p_lines in _mask_scan_variants(content, previous):
+        prev_counts = Counter(p_lines)
+        seen: Counter = Counter()
+        for n in _masked_auth_hits("\n".join(c_lines), forms_re):
+            line = c_lines[n - 1]
+            seen[line] += 1
+            if seen[line] > prev_counts.get(line, 0):
+                new.setdefault(n, line)
+    return sorted(new)
 
 
 def _masked_auth_hits(text: str, forms_re) -> list[int]:
@@ -739,21 +825,20 @@ def sentinel_writeback_blocker(resolved_path: str, previous: str | None,
 
     The corruption story (issue-1208): the model copies a redacted read view back
     verbatim, turning real credentials into dead marker text no later read can restore.
-    R3 rev C stops that AT the write instead of only announcing it after the fact (F06):
-    a line already on disk keeps quiet (round-tripping a file whose sentinel predates
-    this write must not lock the file), but every sentinel-shaped line this write would
-    newly introduce onto an Authorization-style line (including the multi-line
-    continuation shape) refuses the whole write, UNMODIFIED disk included.
+    R3 rev D stops that AT the write, judging the FINAL content the write lands — the
+    caller in ``ShellFileOperations.write_file`` runs this on the exact bytes about to be
+    written, so a patch assembled from several fragments, a local replacement that MOVES a
+    sentinel onto an auth line, and an escaped ``\\u00ab`` spelling are all the same object
+    here (rev C judged raw payload fragments and missed those, F06). A sentinel line whose
+    exact text and occurrence count already sit on disk stays quiet (files that predate the
+    gate must round-trip), but every ADDITIONAL copy this write introduces is refused.
 
     The message must not suggest any channel that bypasses read-view redaction to
     recover the secret (F05) — recovery routes are the file's own history or the
     credential's origin."""
     if not content:
         return None
-    previous_lines = set((previous or "").splitlines())
-    new_lines = content.splitlines()
-    hits = [n for n in _masked_auth_hits("\n".join(new_lines), _SENTINEL_FORMS_RE)
-            if new_lines[n - 1] not in previous_lines]
+    hits = _newly_landed_mask_lines(content, previous, _SENTINEL_FORMS_RE)
     if not hits:
         return None
     shown = ", ".join(str(n) for n in hits[:_MAX_ALERT_LINES])
@@ -796,10 +881,7 @@ def star_contamination_warning(resolved_path: str, previous: str | None,
         current = _plain_text_or_none(resolved_path)
     if current is None:
         return None
-    previous_lines = set((previous or "").splitlines())
-    current_lines = current.splitlines()
-    hits = [n for n in _masked_auth_hits(current, _STAR_MASK_FORMS_RE)
-            if current_lines[n - 1] not in previous_lines]
+    hits = _newly_landed_mask_lines(current, previous, _STAR_MASK_FORMS_RE)
     if not hits:
         return None
     shown = ", ".join(str(n) for n in hits[:_MAX_ALERT_LINES])

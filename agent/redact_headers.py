@@ -269,66 +269,50 @@ def redact_cookie_assignments(text: str, mask) -> str:
 _AUTH_SCHEME_WORDS = frozenset({"bearer", "basic", "bot", "token", "digest",
                                    "negotiate", "ntlm", "oauth"})
 
-# R2 exemption, REV C (gov review B round, F02). The first cut exempted by shape classes
-# that a REAL credential can also wear — pure digits (numeric API secrets exist), any
-# unquoted word the flag-placeholder regex accepted (``[a-z]{1,8}`` matches plausible weak
-# passwords), and anything merely CONTAINING xxx/... (a long random key can). Those are
-# protection regressions, so the exemption is now only for shapes that CANNOT credibly be
-# secret material on the wire:
-#   * reference syntax as the FIRST character: ``$VAR`` ``${VAR}`` ``{token}`` ``<token>``
-#     ``%s`` ``%(name)s`` — none of ``$ < { %`` appears in the first position of a base64,
-#     hex, JWT or vendor-key alphabet, so a real value never starts there;
-#   * SCREAMING_SNAKE names (upper letters/digits with at least one underscore) — env-name
-#     convention; a real high-entropy key mixes case or carries symbols outside the class;
-#   * word chains where EVERY segment self-declares placeholder identity (``your-token``,
-#     ``insert-here``, ``change-me``) — passphrases like ``correct-horse-battery`` fail
-#     because their words are not placeholder vocabulary;
-#   * runs of x/X or dots used as docs fillers (``xxxx``, ``...``) only as the WHOLE value;
-#   * the redaction sentinel family stays via _already_masked_auth_value, not here.
-_SCREAMING_SNAKE_RE = re.compile(r"[A-Z][A-Z0-9]*_[A-Z0-9_]+")
-_FILLER_RUN_RE = re.compile(r"(?:[Xx]{3,}|\.{3,})")
-# Segments a placeholder can be built from; a value whose every segment is here and whose
-# at least one segment is STRONG is declaring itself a placeholder, not hiding a secret.
-_STRONG_SEGMENT_WORDS = frozenset({
-    "your", "my", "our", "sample", "example", "fake", "dummy", "placeholder",
-    "change", "changeme", "insert", "here", "redacted", "todo", "fixme",
-})
-_SEGMENT_WORDS = _STRONG_SEGMENT_WORDS | frozenset({
-    "token", "key", "keys", "api", "apikey", "secret", "value", "auth", "bearer",
-    "basic", "account", "creds", "credentials", "client", "user", "admin", "org",
-    "id", "name", "access", "refresh",
-})
-# A single word that declares placeholder identity outright; no real weak-password form
-# ("password", "admin", "test") belongs here — those must stay masked.
-_SELF_DECLARING_WORDS = frozenset({
-    "placeholder", "changeme", "change_me", "sample", "example", "fake", "dummy",
-    "todo", "fixme", "redacted", "yourtoken", "your_token", "yourkey", "your_api_key",
-})
+# R2 exemption, REV D (gov review C round, F02). Rev C cut the loosest classes but kept
+# convention shapes (SCREAMING_SNAKE env names, placeholder-word chains, x/dot fillers,
+# self-declaring words) and a FIRST-CHARACTER check on reference punctuation. The C round
+# showed both still fail the "cannot credibly be real secret material" bar: the RFC bearer
+# alphabet includes upper case, digits and underscore, so an opaque real token CAN wear an
+# env-name shape; self-hosted credentials ignore vendor formats; weak-but-real credentials
+# exist in every shape; and a value merely STARTING with $ < { % is not proven to be an
+# interpolation. The exemption therefore shrinks to COMPLETE reference/interpolation
+# syntax: whole-string matches whose closing form is structurally required — an opaque
+# credential cannot legally contain these delimiters, so full-form (not first-char)
+# matching is what carries the guarantee. Every convention class is gone: YOUR_TOKEN,
+# MY_SECRET, xxxx and placeholder word chains now mask on every channel (the safe side;
+# the pre-write sentinel gate keeps their files editable via targeted patches, and the
+# F05-compliant refusal message routes values to their origin).
+_REF_DOLLAR_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::-[^{}$]*)?\}|\$[A-Za-z_][A-Za-z0-9_]*")
+_REF_BRACE_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*(?:[.\-][A-Za-z_][A-Za-z0-9_]*)*(?:\[\d+\])?\}")
+_REF_ANGLE_RE = re.compile(r"<[A-Za-z_][A-Za-z0-9_]*(?:[ .:\-][A-Za-z_][A-Za-z0-9_]*)*>")
+_REF_PERCENT_RE = re.compile(r"%\([A-Za-z_][A-Za-z0-9_]*\)[sd]|%[sd]")
 
 
 def _auth_shape_is_placeholder(value: str) -> bool:
-    """True only for values that CANNOT credibly be real secret material (rev C, F02).
+    """True only for values that ARE complete reference/interpolation syntax (rev D, F02).
 
-    Shape-based by necessity (the redactor sees no registry), but every accepted shape is
-    a shape real credential alphabets do not produce in that position: leading reference
-    punctuation, SCREAMING_SNAKE env names, self-declaring word chains, whole-value x/dot
-    fillers. Pure digits, short lowercase words and substring ``xxx`` — all shapes a real
-    credential can wear — are NO LONGER exempt."""
+    Full-form by design: ``$3cret!``, ``<x`` or ``{unclosed`` wear reference PUNCTUATION at
+    the first character without being references, and a real credential can hold those
+    bytes — they mask. Trailing prose punctuation (comma, semicolon, quote, period after a
+    closed reference) is tolerated ONLY after the closing delimiter, never inside it."""
     probe = value[1:] if value[:2] == "\\$" else value
-    probe = probe.strip().strip(")]},;:'\"")
+    probe = probe.strip()
     if not probe:
         return False
-    if probe[0] in "$<{%":
-        return True
-    if _SCREAMING_SNAKE_RE.fullmatch(probe) or _FILLER_RUN_RE.fullmatch(probe):
-        return True
-    low = probe.lower()
-    if low in _SELF_DECLARING_WORDS:
-        return True
-    segments = re.split(r"[-_.]", probe)
-    return (len(segments) >= 2
-            and all(seg.lower() in _SEGMENT_WORDS for seg in segments)
-            and any(seg.lower() in _STRONG_SEGMENT_WORDS for seg in segments))
+    # A reference's own closing delimiter must survive the strip: trim only separators and
+    # quotes that FOLLOW the closed form, never inside it.
+    for regex in (_REF_DOLLAR_RE, _REF_BRACE_RE, _REF_ANGLE_RE, _REF_PERCENT_RE):
+        if regex.fullmatch(probe):
+            return True
+    tail = re.match(r"^(.*?)([\"'`,;]*)$", probe)
+    core = tail.group(1) if tail else probe
+    for regex in (_REF_DOLLAR_RE, _REF_BRACE_RE, _REF_ANGLE_RE, _REF_PERCENT_RE):
+        if regex.fullmatch(core):
+            return True
+    # dict-access / template suffixes inside quotes: {"Authorization: Bearer "+tok} style
+    # never reaches here as an Authorization VALUE; nothing else is exempt.
+    return False
 
 
 def _already_masked_auth_value(value: str, following: str) -> bool:

@@ -90,42 +90,54 @@ class TestR1ForceChannelsUnchanged:
         assert GH_FAKE not in redact_sensitive_text(_auth_line(GH_FAKE), force=True)
 
 
-class TestR2PlaceholderExemption:
-    """R2: shape-whitelisted placeholder values survive a read view untouched (code_file)."""
+class TestR2ReferenceSyntaxExemption:
+    """R2 rev D (gov review C, F02): ONLY complete reference/interpolation syntax survives
+    a read view untouched (code_file). Convention shapes — env names, placeholder words,
+    filler runs — are real-credential-wearable and now mask (see
+    ``TestR2RevDConventionShapesMasked``)."""
 
     @pytest.mark.parametrize("value", [
         "$API_TOKEN",
         "${API_TOKEN}",
+        "${DB_URL:-postgres://h}",  # closed form with default clause
         r"\${MCP_SKILLS_API_KEY}",   # an escaped template literal (JS/shell docs)
         "%s",
         "%(name)s",
-        "{}",
         "{token}",
+        "{client.secret}",
         "<token>",
-        "PLACEHOLDER",
-        "CHANGE_ME",
-        "YOUR_API_KEY",
-    ], ids=["$VAR", "${VAR}", "escaped-${VAR}", "%s", "%(name)s", "braces-empty",
-            "braces-ref", "angle-ref", "PLACEHOLDER", "CHANGE_ME", "YOUR_*"])
-    def test_placeholder_value_round_trips_in_read_view(self, value):
+    ], ids=["$VAR", "${VAR}", "${VAR:-def}", "escaped-${VAR}", "%s", "%(name)s",
+            "braces-ref", "braces-attr", "angle-ref"])
+    def test_reference_value_round_trips_in_read_view(self, value):
         text = _auth_line(value)
-        assert _read_view(text) == text, f"placeholder {value!r} was rewritten in the read view"
+        assert _read_view(text) == text, f"reference {value!r} was rewritten in the read view"
 
-    def test_docs_example_block_untouched(self):
+    @pytest.mark.parametrize("value", [
+        "$3cret!",        # reference PUNCTUATION worn by real material: first char is not proof
+        "{unclosed",      # no closing delimiter -> not syntax
+        "<x",             # ditto
+        "%zz",            # not a conversion spec
+        "Bearer%20",      # percent sign inside a real token
+    ], ids=["$first-char", "brace-open-only", "angle-open-only", "pct-junk", "pct-enc"])
+    def test_reference_like_but_not_syntax_stays_masked(self, value):
+        out = _read_view(_auth_line(value))
+        assert value not in out, f"not a complete reference yet survived: {value!r}"
+
+    def test_docs_reference_block_untouched(self):
+        # F09 (rev C lineage): the fixture must be honest, compilable code with NO mask
+        # literals (the first cut carried an unclosed quote and the very star shapes this
+        # gate hunts). rev D: only COMPLETE references survive a docs block untouched.
         docs = (
             'API_DOCS = {\n'
-            '    "auth_example": "Authorization: Bearer $TOKEN",\n'
-            '    "basic_example": "Authorization: Basic PLACEHOLDER",\n'
+            '    "auth_example": "Authorization: Bearer ${API_TOKEN}",\n'
+            '    "basic_example": "Authorization: Basic %s",\n'
             '}\n'
             'def render(key):\n'
             '    return "Authorization: %s" % key\n'
         )
-        assert _read_view(docs) == docs, "a documentation block was rewritten in the read view"
-        # F09 (rev C): the fixture must be honest, compilable code with NO mask literals
-        # (the first cut carried an unclosed quote and the very star shapes this gate hunts).
+        assert _read_view(docs) == docs, "a reference-bearing docs block was rewritten"
         compile(docs, "<docs-fixture>", "exec")
-        assert "*".join([chr(42)]*2) not in docs and chr(42)*3 not in docs, \
-            "docs fixture carries redaction mask text"
+        assert chr(42) * 3 not in docs, "docs fixture carries redaction mask text"
         assert "\u00abredacted" not in docs, "docs fixture carries sentinel text"
 
     def test_key_name_scenario_untouched(self):
@@ -251,19 +263,32 @@ class TestR2RevCRealShapesStayMasked:
             "wearable shape " + repr(value) + " was exempted in a code read")
 
 
-class TestR2RevCPlaceholderRetention:
-    """The retained exemption accepts only shapes that CANNOT be real secret material:
-    leading reference punctuation, SCREAMING_SNAKE, whole-value fillers, and word chains
-    built entirely from placeholder vocabulary with at least one self-declaring word."""
+class TestR2RevDConventionShapesMasked:
+    """R2 rev D (gov review C round, F02): every convention class rev C still exempted is
+    real-credential-wearable. The RFC bearer alphabet includes upper case, digits and
+    underscore, so an opaque key CAN wear an env-name shape; self-hosted secrets ignore
+    vendor formats; filler runs are exactly what weak keys look like. The exemption
+    shrank to COMPLETE reference syntax only — SCREAMING_SNAKE, self-declaring word
+    chains and dot/x filler runs now mask on the read view. Files carrying them stay
+    editable: the pre-write sentinel gate refuses only NEW sentinel-form copy-back, and
+    the refusal text routes values to their origin (F05)."""
 
-    @pytest.mark.parametrize("value", [
-        "your-token", "insert-here", "MY_KEY", "YOUR_API_KEY", "CHANGE_ME",
-        "xxxx", "...", "%s", "%(name)s",
+    @pytest.mark.parametrize("value,expect", [
+        ("your-token", "absent"), ("insert-here", "absent"), ("MY_KEY", "absent"),
+        ("YOUR_API_KEY", "absent"), ("CHANGE_ME", "absent"), ("xxxx", "absent"),
+        ("...", "rewritten"),
     ], ids=["your-token", "insert-here", "screaming", "your-key", "change-me",
-            "xrun", "dots", "pct-s", "pct-name-s"])
-    def test_self_declaring_placeholder_survives_read_view(self, value):
-        text = _auth_line(value)
-        assert _read_view(text) == text, "placeholder " + repr(value) + " was rewritten"
+            "xrun", "dots"])
+    def test_convention_shape_masks_in_read_view(self, value, expect):
+        line = _auth_line(value)
+        out = _read_view(line)
+        assert out != line, "convention shape " + repr(value) + " survived untouched"
+        # Mask proof: the value was replaced by the read-view sentinel (or a star mask).
+        assert (chr(0xab) + "redacted") in out or chr(42) * 3 in out
+        if expect == "absent":
+            assert value not in out, "raw convention shape still visible in the view"
+        # dots is the honest exception: the sentinel itself carries an ellipsis, so only
+        # the rewrite is provable there — no raw-secret claim is made for 3 dots.
 
 
 class TestF01ForceNeverInheritsExemption:
