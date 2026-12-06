@@ -209,9 +209,41 @@ class TestR3RevEContextDomainCounts:
     existing auth-context sentinel round-trips quiet and an extra copy is caught."""
 
     def test_sentinel_moved_from_prose_onto_auth_line_is_refused(self):
+        # rev F (E-F02): the moved line must be BYTE-IDENTICAL across the two versions —
+        # rev E's fixture re-indented and re-quoted the sentinel, so the texts never
+        # matched even under rev-D's all-lines counting and the test could not fail the
+        # old bug. Same line text, only the auth CONTEXT changes.
         from tools.file_tools_write_guards import sentinel_writeback_blocker
-        previous = _SENT + "\n# the marker left over from old docs\n"
-        content = '"Authorization":\n    "' + _SENT + '"\n'
+        line = '"\u00abredacted-secret\u00bb",'
+        previous = "# leftover docs from the old read view\n" + line + "\n"
+        content = '"Authorization":\n' + line + "\n"
+        assert line in (previous or "").splitlines()  # exact text already on disk...
+        assert sentinel_writeback_blocker("/any/path", previous, content) is not None
+
+    def test_migration_counterexample_discriminates_revD_counting(self):
+        # rev F (E-F02): prove the counterexample actually kills the rev-D implementation
+        # (test bidirectional validity): under rev-D counting (previous by ALL raw line
+        # texts) this exact payload is waved through; rev-F counts hits-vs-hits and refuses.
+        from collections import Counter
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _masked_auth_hits, sentinel_writeback_blocker)
+
+        def _revD_reference_newly(content: str, previous: str) -> list[int]:
+            lines = content.splitlines()
+            prev_all = Counter((previous or "").splitlines())  # the rev-D domain bug
+            seen: Counter = Counter()
+            out: list[int] = []
+            for n in _masked_auth_hits(lines, _SENTINEL_FORMS_RE):
+                line = lines[n - 1]
+                seen[line] += 1
+                if seen[line] > prev_all.get(line, 0):
+                    out.append(n)
+            return out
+
+        line = '"\u00abredacted-secret\u00bb",'
+        previous = "# leftover docs from the old read view\n" + line + "\n"
+        content = '"Authorization":\n' + line + "\n"
+        assert _revD_reference_newly(content, previous) == []  # rev-D: blind, would land
         assert sentinel_writeback_blocker("/any/path", previous, content) is not None
 
     def test_second_copy_of_existing_sentinel_line_is_refused(self):
@@ -243,3 +275,79 @@ class TestR3RevEHostSnapshotNeverBlocks:
         t0 = _time.monotonic()
         assert _plain_text_or_none(str(fifo)) is None
         assert _time.monotonic() - t0 < 2.0, "FIFO snapshot blocked the read path"
+
+    def test_fifo_snapshot_hard_timeout_in_subprocess(self, tmp_path: Path):
+        # rev F (E-F03): the in-process timing assert only measures AFTER a return — if a
+        # regression blocked forever the test itself would hang, not fail. The hard bound
+        # must be independent of the measured function, so run the same call in a child
+        # the harness kills: TimeoutExpired is the failure mode for a blocking regression.
+        import os as _os
+        import subprocess
+        import sys
+        if not hasattr(_os, "mkfifo"):
+            pytest.skip("platform without mkfifo")
+        fifo = tmp_path / "pipe2.fifo"
+        _os.mkfifo(str(fifo))
+        repo_root = Path(__file__).resolve().parents[2]
+        code = (
+            "from tools.file_tools_write_guards import _plain_text_or_none\n"
+            f"assert _plain_text_or_none({str(fifo)!r}) is None\n"
+            "print('FIFO-OK')\n"
+        )
+        try:
+            r = subprocess.run([sys.executable, "-c", code], cwd=str(repo_root),
+                               capture_output=True, text=True, timeout=15, check=False)
+        except subprocess.TimeoutExpired:
+            pytest.fail("_plain_text_or_none blocked on a FIFO (hard 15s bound exceeded)")
+        else:
+            assert r.returncode == 0 and "FIFO-OK" in r.stdout, repr(r.stderr[-400:])
+
+
+class TestR3RevFLineModelParity:
+    """E-F01 (rev F): escape decoding that produces NEWLINES must not fork the line-number
+    space. Rev E decoded per line while keeping the list short, then re-split the joined
+    text for hit counting — the re-split numbers indexed the short list, corrupting BOTH
+    the refusal gate and the warning report (isolated IndexError). The fix carries one
+    flattened physical-line record through decode, hit, count and reporting; the
+    prefilter judges the same per-line model so recognition parity holds by construction."""
+
+    # one RAW line; \x0a decodes to a real newline, splitting it into two physical lines
+    _SPLIT = '    "Authorization":\\x0a\\u00abredacted-secret\\u00bb'
+
+    def test_decoded_newline_sentinel_refuses_instead_of_indexerror(self, tmp_path: Path):
+        p = tmp_path / "client.py"
+        res = _write(p, self._SPLIT + "\n")
+        # rev E raised IndexError inside the chokepoint; rev F refuses structurally.
+        assert res.get("error") and "write refused" in res["error"], (
+            "decoded-newline sentinel evaded or crashed the refusal gate: " + repr(res))
+        assert not p.exists(), "refused write still landed bytes"
+
+    def test_decoded_newline_star_shape_warns_with_line_number(self):
+        # the SAME counter feeds the post-write warning; the alert path must report the
+        # hit in the decoded physical-line space (line 2), never raise.
+        import re as _re
+        from tools.file_tools_write_guards import star_contamination_warning
+        current = '    "Authorization":\\x0a***\n'
+        msg = star_contamination_warning("/any/path", "x = 1\n", current)
+        assert msg and " now contain " in msg, repr(msg)
+        nums = {int(x) for x in _re.findall(r"\d+", msg.split(" now contain")[0])}
+        assert 2 in nums, f"decoded-newline hit lost from the alert report: {msg!r}"
+
+    def test_crossline_fragment_has_prefilter_scanner_parity(self):
+        # Rev E's blob search let [REDACTED\x0aPRIVATE\x0aKEY] fire the prefilter via
+        # the regex's \s+ across the decoded newline while the per-line scanner could
+        # never judge the fragments — a recognition-domain divergence. Both sides now
+        # read the same flattened line list: fragments are invisible to BOTH, and the
+        # single-line spelling stays visible to both.
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_form_present)
+
+        def scanner_hits(content: str) -> list[int]:
+            return _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE)
+
+        fragment = '    "Authorization":[REDACTED\\x0aPRIVATE\\x0aKEY]\n'
+        assert not sentinel_form_present(fragment), "prefilter over-fired on fragments"
+        assert not scanner_hits(fragment), "scanner diverged from prefilter"
+        whole = '    "Authorization": [REDACTED PRIVATE KEY]\n'
+        assert sentinel_form_present(whole)
+        assert scanner_hits(whole), "single-line sentinel lost by the scanner"

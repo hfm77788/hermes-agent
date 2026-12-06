@@ -691,19 +691,24 @@ _MAX_SNAPSHOT_BYTES = 1_000_000
 
 def sentinel_form_present(text: str) -> bool:
     """Prefilter for the write chokepoint, DERIVED from the scanner's own matcher
-    (rev E, D-F02): True whenever ``_SENTINEL_FORMS_RE`` can match the text as written
-    OR after the same ``_line_escape_variants`` decode ``_mask_scan_variants`` applies.
-    Rev D spelled the marker vocabularies by hand and under-recognized: escaped spellings
-    like ``\\x5BREDACTED\\x5d`` decoded to a sentinel for the full scanner yet returned
+    (rev E, D-F02): True whenever ``_SENTINEL_FORMS_RE`` matches one of the physical
+    lines the scanner itself would judge — the lines as written, or after the same
+    ``_line_escape_variants`` decode ``_mask_scan_variants`` applies. Rev D spelled the
+    marker vocabularies by hand and under-recognized: escaped spellings like
+    ``\\x5BREDACTED\\x5d`` decoded to a sentinel for the full scanner yet returned
     False here, silently skipping the whole judgment — exactly the under-inclusive case
-    this prefilter must never be. Deriving from the same regex/decoder pair removes the
-    drift surface entirely; over-inclusion stays harmless (this only decides WHETHER to
-    run ``sentinel_writeback_blocker``)."""
-    if _SENTINEL_FORMS_RE.search(text):
+    this prefilter must never be. Rev F (E-F01) searches the SAME per-line model instead
+    of a joined blob: the blob search let ``[REDACTED\\nPRIVATE\\nKEY]``-style
+    across-newline ``\\s+`` matches fire the prefilter while the per-line scanner could
+    never judge those fragments — recognition parity now holds by construction, both
+    directions. Over-inclusion stays harmless (this only decides WHETHER to run
+    ``sentinel_writeback_blocker``); parity kills the divergence, not the safety margin."""
+    c_lines = text.splitlines()
+    if any(_SENTINEL_FORMS_RE.search(line) for line in c_lines):
         return True
     if "\\u" in text or "\\x" in text:
-        decoded = "\n".join(_line_escape_variants(text.splitlines()))
-        return bool(_SENTINEL_FORMS_RE.search(decoded))
+        return any(_SENTINEL_FORMS_RE.search(line)
+                   for line in _line_escape_variants(c_lines))
     return False
 
 
@@ -764,9 +769,15 @@ _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
 def _line_escape_variants(lines: list[str]) -> list[str]:
-    """Same line count with literal \\uXXXX / \\xHH sequences decoded (rev D, F06): a
+    """Decode literal \\uXXXX / \\xHH sequences per line AND flatten (rev F, E-F01): a
     sentinel written as ``\\u00abredacted\\u00bb`` in a patch payload is the SAME shape on
     disk once JSON/python string escapes are expanded, so both spellings must be scanned.
+    Rev E kept the input list length fixed even when a decoded ``\\x0a`` / ``\\u000a``
+    produced a real newline — the caller then indexed that short list with line numbers
+    re-derived from a re-split of the joined text, and the two numbering spaces disagreed:
+    miscounts plus an IndexError at the chokepoint. A decoded newline IS a physical line
+    break in the final bytes, so the model must contain it: one input line expands into
+    that many entries and every consumer shares this one structured physical-line record.
     Undecodable bytes keep the original line (never fabricate a hit from broken escapes)."""
     out: list[str] = []
     for line in lines:
@@ -778,7 +789,7 @@ def _line_escape_variants(lines: list[str]) -> list[str]:
             dec = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), dec)
         except ValueError:
             dec = line
-        out.append(dec)
+        out.extend(dec.split("\n"))
     return out
 
 
@@ -809,9 +820,9 @@ def _newly_landed_mask_lines(content: str, previous: str | None,
     new: dict[int, str] = {}
     for c_lines, p_lines in _mask_scan_variants(content, previous):
         prev_counts = Counter(p_lines[n - 1] for n in
-                              _masked_auth_hits("\n".join(p_lines), forms_re))
+                              _masked_auth_hits(p_lines, forms_re))
         seen: Counter = Counter()
-        for n in _masked_auth_hits("\n".join(c_lines), forms_re):
+        for n in _masked_auth_hits(c_lines, forms_re):
             line = c_lines[n - 1]
             seen[line] += 1
             if seen[line] > prev_counts.get(line, 0):
@@ -819,8 +830,15 @@ def _newly_landed_mask_lines(content: str, previous: str | None,
     return sorted(new)
 
 
-def _masked_auth_hits(text: str, forms_re) -> list[int]:
-    """1-based line numbers where a mask form sits on an Authorization-style line.
+def _masked_auth_hits(lines: list[str], forms_re) -> list[int]:
+    """1-based positions in the CALLER's structured physical-line list where a mask form
+    sits on an Authorization-style line.
+
+    Rev F (E-F01) takes the line list directly instead of a joined string it re-splits:
+    the re-split could invent MORE logical lines than the caller's list held (escape
+    decoding produces real newlines), so the returned numbers indexed the wrong — or a
+    nonexistent — entry. Both the refusal gate and the warning path count through this
+    one function, so a single consistent record keeps their reports honest too.
 
     Covers the continuation shape (F07): a masked line also counts when it sits directly
     under a line whose Authorization header ends SUSPENDED (name present, value on the
@@ -830,7 +848,7 @@ def _masked_auth_hits(text: str, forms_re) -> list[int]:
 
     hits: list[int] = []
     previous_gated_suspended = False
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(lines, 1):
         gated = bool(_AUTH_GATE_RE.search(line))
         if (gated or previous_gated_suspended) and forms_re.search(line):
             hits.append(number)
