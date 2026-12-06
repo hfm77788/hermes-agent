@@ -351,3 +351,17 @@ class TestR3RevFLineModelParity:
         whole = '    "Authorization": [REDACTED PRIVATE KEY]\n'
         assert sentinel_form_present(whole)
         assert scanner_hits(whole), "single-line sentinel lost by the scanner"
+
+    def test_decoded_cr_splits_like_the_raw_line_domain(self):
+        # The decode model splits with str.splitlines, the same convention the raw
+        # content.splitlines() domain uses — so a decoded \x0d (lone CR) moves the auth
+        # gate and the sentinel onto different lines in BOTH spellings, and the refusal
+        # gate catches the continuation shape identically. Any other split convention
+        # would fork the two numbering spaces again (E-F01's failure class).
+        from tools.file_tools_write_guards import (
+            _SENTINEL_FORMS_RE, _newly_landed_mask_lines, _line_escape_variants)
+        raw_line = '    "Authorization":\\x0d\\u00abredacted-secret\\u00bb'
+        decoded = _line_escape_variants([raw_line])
+        assert len(decoded) == 2, f"decoded CR must split: {len(decoded)} entries"
+        hits = _newly_landed_mask_lines(raw_line + "\n", "", _SENTINEL_FORMS_RE)
+        assert hits, "decoded-CR continuation lost by the unified line model"

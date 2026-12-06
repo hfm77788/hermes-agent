@@ -777,7 +777,9 @@ def _line_escape_variants(lines: list[str]) -> list[str]:
     re-derived from a re-split of the joined text, and the two numbering spaces disagreed:
     miscounts plus an IndexError at the chokepoint. A decoded newline IS a physical line
     break in the final bytes, so the model must contain it: one input line expands into
-    that many entries and every consumer shares this one structured physical-line record.
+    that many entries (split by ``str.splitlines`` — the SAME line convention the raw
+    ``content.splitlines()`` domain uses), and every consumer shares this one structured
+    physical-line record.
     Undecodable bytes keep the original line (never fabricate a hit from broken escapes)."""
     out: list[str] = []
     for line in lines:
@@ -789,7 +791,7 @@ def _line_escape_variants(lines: list[str]) -> list[str]:
             dec = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), dec)
         except ValueError:
             dec = line
-        out.extend(dec.split("\n"))
+        out.extend(dec.splitlines())
     return out
 
 
