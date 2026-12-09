@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -262,6 +263,11 @@ def _settings(ctx: Any) -> dict[str, Any]:
         "downgrade_recent_tail_chars": _as_int(
             value("downgrade_recent_tail_chars", 1200), 1200, low=0, high=8000
         ),
+        # Config-driven downgrade veto: turns whose latest user text matches a
+        # protected-intent regex (e.g. shopping decisions) never downgrade
+        # max->flash, whatever Jev answers. Empty list = guard disabled.
+        "no_downgrade_patterns": _string_list(value("no_downgrade_patterns", [])),
+        "no_downgrade_profiles": _string_list(value("no_downgrade_profiles", [])),
         "max_model_aliases": _string_map(value("max_model_aliases", {})),
         "min_reasoning_effort": min_reasoning_effort,
         "allow_max": _as_bool(value("allow_max", True), True),
@@ -322,6 +328,15 @@ def _string_map(raw: Any) -> dict[str, str]:
         if key_s and value_s:
             result[key_s] = value_s
     return result
+
+
+def _string_list(raw: Any) -> list[str]:
+    """List of non-empty strings (accepts a list or a comma-separated string)."""
+    if isinstance(raw, str):
+        raw = [part.strip() for part in raw.split(",")]
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if str(item).strip()]
 
 
 def _matched_provider_id(
@@ -801,6 +816,35 @@ def _is_continuation(text: str) -> bool:
     return stripped.startswith(_CONTINUATION_PREFIXES)
 
 
+def _no_downgrade_guard(settings: dict[str, Any], user_text: str) -> str | None:
+    """Return the first protected-intent pattern matching the latest user text.
+
+    A match means this turn carries a decision the seat must keep on its
+    strongest model (shopping decisions: selection, pricing, risk verdicts),
+    so the caller must refuse any max->flash downgrade for the turn.
+    Fail-open: no patterns configured, profile not in scope, or invalid
+    regexes never block routing.
+    """
+    patterns = settings.get("no_downgrade_patterns") or []
+    if not patterns:
+        return None
+    profiles = settings.get("no_downgrade_profiles") or []
+    if profiles and settings.get("profile") not in profiles:
+        return None
+    text = (user_text or "").strip()
+    if not text:
+        return None
+    for pattern in patterns:
+        try:
+            if re.search(pattern, text):
+                return pattern
+        except re.error:
+            _warn_rate_limited(
+                "jev-aliyun-qwen-router: invalid no_downgrade pattern %r skipped", pattern
+            )
+    return None
+
+
 def _recent_tail(request: dict[str, Any], settings: dict[str, Any]) -> str:
     """Last two visible messages before the latest user turn, truncated and
     redacted, so Jev can tell standalone questions from task continuations."""
@@ -915,12 +959,20 @@ def route_request(ctx: Any, **kwargs: Any) -> dict[str, Any] | None:
                 msg_count <= settings["downgrade_max_history_messages"]
                 and ctx_chars <= settings["downgrade_max_context_chars"]
             )
+            downgrade_ok = not _is_continuation(user_text)
+            guard_pattern = _no_downgrade_guard(settings, user_text) if downgrade_ok else None
+            if guard_pattern:
+                downgrade_ok = False
+                logger.info(
+                    "jev-aliyun-qwen-router: no_downgrade_guard profile=%s turn_id=%.40s pattern=%r (protected decision text; max->flash downgrade blocked)",
+                    settings["profile"], turn_id, guard_pattern,
+                )
             decision, parse_reason = _parse_route_with_reason(
                 response,
                 settings=settings,
                 active_model=active_model,
                 latency_ms=latency_ms,
-                downgrade_ok=not _is_continuation(user_text),
+                downgrade_ok=downgrade_ok,
                 strict_gate=not small_session,
                 effective_max_model=effective_max,
             )
