@@ -3,12 +3,30 @@ fallback walk (chat_completion_helpers) and restore_primary_runtime (agent_runti
 import logging
 import math
 import time
+import hermes_time
 
 from agent.error_classifier import FailoverReason
 
 logger = logging.getLogger(__name__)
 
 _RATE_LIMIT_FAILOVER_REASONS = frozenset({FailoverReason.rate_limit, FailoverReason.billing, FailoverReason.upstream_rate_limit})
+
+# Fallback chain exhausted on a non-rate-limit failure (#24996): arm a short
+# cooldown so the NEXT turn's restore_primary_runtime stays gated instead of
+# resetting _fallback_index=0 and re-marshaling the whole context across every
+# provider again (memory/swap exhaustion on constrained hosts). Rate-limit /
+# billing reasons keep their own longer cooldown.
+_FALLBACK_EXHAUSTED_COOLDOWN_S = 5.0
+
+
+def _fallback_chain_exhausted(agent, reason: FailoverReason | None) -> bool:
+    """Chain exhausted (always False). A non-empty chain walked on a non-rate-limit failure arms a
+    short cooldown so next turn's restore_primary_runtime stays gated instead of replaying the whole
+    context across every provider again."""
+    if agent._fallback_chain and reason not in _RATE_LIMIT_FAILOVER_REASONS:
+        agent._rate_limited_until = max(
+            getattr(agent, "_rate_limited_until", 0) or 0, hermes_time.deadline_clock() + _FALLBACK_EXHAUSTED_COOLDOWN_S)
+    return False
 
 
 def _provider_reset_delay(reset_at) -> float | None:
@@ -65,6 +83,12 @@ def _arm_rate_limit_cooldown(
 
     Fork circuit semantics: cooldown is the MAX of exponential backoff and the provider
     reset window, and never shrinks an existing longer cooldown (open-circuit monotonic).
+
+    ``reset_at`` is an absolute wall-clock timestamp while ``_rate_limited_until`` uses the suspend-inclusive deadline clock;
+    convert through a duration so wall-clock epoch values never enter the deadline comparison.
+    Missing, invalid, or expired provider resets retain the 60s → 2m → ... → 4h fallback.
+    Only arm when leaving the primary: chain-switching from an active fallback means the primary
+    was not the failing source. Return the armed cooldown in seconds, or None when not armed.
     """
     if reason not in _RATE_LIMIT_FAILOVER_REASONS:
         return None
@@ -87,7 +111,7 @@ def _arm_rate_limit_cooldown(
         if reset_delay is not None and 0 <= reset_delay <= 32 * 24 * 3600:
             backoff_seconds = max(backoff_seconds, int(math.ceil(reset_delay)) + 2)
 
-    now_mono = time.monotonic()
+    now_mono = hermes_time.deadline_clock()
     existing_remaining = max(
         0, int(math.ceil((getattr(agent, "_rate_limited_until", 0) or 0) - now_mono))
     )
