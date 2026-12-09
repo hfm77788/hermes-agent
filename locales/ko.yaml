@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "취소"
     prompt_other: "✏️ 기타 (직접 입력)"
     prompt_expired: ⌛ 이 프롬프트는 더 이상 답변을 기다리지 않아요. 일반 메시지로 답변을 보내 주세요.
+  feishu:
+    clarify:
+      title: "Hermes가 입력을 기다리고 있어요"
+      other: "✏️ 기타 (직접 입력)"
+      awaiting_typed: "{user}의 직접 입력을 기다리고 있어요…"
+    picker:
+      apply_error: "선택 적용 오류: {error}"
+    approval:
+      action_session: "세션"
+      action_always: "항상"
+      resolved_once: "한 번 승인됨"
+      resolved_session: "세션 동안 승인됨"
+      resolved_always: "영구 승인됨"
+      resolved_deny: "거부됨"
+      resolved_fallback: "처리됨"
+      resolved_by_user: "{icon} **{label}** — {user}"
+    update_prompt:
+      title: "☤ 업데이트에 입력이 필요해요"
+      default_hint: "\n\n기본값: `{default}`"
+      answer_yes: "✓ 예"
+      answer_no: "✗ 아니요"
+      word_yes: "예"
+      word_no: "아니요"
+      answered_title: "{icon} 업데이트 질문에 답변됨: {answer}"
+      answered_by: "**{user}**님이 답변했어요"
+    media:
+      gif_downgraded: "[GIF를 파일로 전환했어요]"
+      gif_downgraded_caption: "[GIF를 파일로 전환했어요]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔생각 중"
+      done: "🥳완료"
+  weixin:
+    voice_as_attachment: "[음성 메시지 첨부]"
+  wecom:
+    media:
+      kind_image: "이미지"
+      kind_video: "동영상"
+      kind_voice: "음성 메시지"
+      file_too_large: "파일 크기 {size_mb}MB가 WeCom의 20MB 한도를 넘어 보낼 수 없어요. 파일을 압축하거나 크기를 줄여 보세요."
+      voice_format_downgraded: "음성 형식 {content_type}은(는) 지원되지 않아요 (WeCom은 AMR만 허용). 대신 파일로 보냈어요."
+      size_downgraded: "{label} 크기 {size_mb}MB가 {cap} 한도를 넘어 대신 파일로 보냈어요."
 slash:
   folded:
     goal-add: "활성 목표에 추가 기준 추가 또는 관리"

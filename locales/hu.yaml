@@ -667,7 +667,7 @@ gateway:
     text_choice_joiner: ", "
     text_choice_last: |
       , vagy {choice}.
-    text_body: |+
+    text_body: |
       {heading}
       ```
       {command}
@@ -1506,6 +1506,48 @@ platform:
     confirm_cancel: "Mégse"
     prompt_other: "✏️ Egyéb (írd be a választ)"
     prompt_expired: ⌛ Ez a kérdés már nem vár válaszra. Küldd el a válaszodat normál üzenetként.
+  feishu:
+    clarify:
+      title: "A Hermes a válaszodra vár"
+      other: "✏️ Egyéb (írd be a választ)"
+      awaiting_typed: "Várakozás {user} beírt válaszára…"
+    picker:
+      apply_error: "Hiba a választás alkalmazásakor: {error}"
+    approval:
+      action_session: "Munkamenet"
+      action_always: "Mindig"
+      resolved_once: "Egyszer jóváhagyva"
+      resolved_session: "Munkamenetre jóváhagyva"
+      resolved_always: "Véglegesen jóváhagyva"
+      resolved_deny: "Elutasítva"
+      resolved_fallback: "Elbírálva"
+      resolved_by_user: "{icon} **{label}** — {user}"
+    update_prompt:
+      title: "☤ A frissítéshez a válaszod kell"
+      default_hint: "\n\nAlapértelmezett: `{default}`"
+      answer_yes: "✓ Igen"
+      answer_no: "✗ Nem"
+      word_yes: "Igen"
+      word_no: "Nem"
+      answered_title: "{icon} Frissítési kérdés megválaszolva: {answer}"
+      answered_by: "Válaszolt: **{user}**"
+    media:
+      gif_downgraded: "[GIF fájlként elküldve]"
+      gif_downgraded_caption: "[GIF fájlként elküldve]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Gondolkodom"
+      done: "🥳Kész"
+  weixin:
+    voice_as_attachment: "[hangüzenet mellékletként]"
+  wecom:
+    media:
+      kind_image: "Kép"
+      kind_video: "Videó"
+      kind_voice: "Hangüzenet"
+      file_too_large: "A fájl mérete ({size_mb} MB) meghaladja a WeCom 20 MB-os korlátját, így nem küldhető el. Próbáld tömöríteni vagy kisebbre venni a fájlt."
+      voice_format_downgraded: "A {content_type} hangformátum nem támogatott (a WeCom csak AMR-t fogad); fájlként küldtem el helyette."
+      size_downgraded: "{label} mérete ({size_mb} MB) meghaladja a {cap} korlátot; fájlként küldtem el helyette."
 slash:
   folded:
     goal-add: "További kritériumok hozzáadása vagy kezelése az aktív célhoz"

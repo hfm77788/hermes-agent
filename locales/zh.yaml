@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "取消"
     prompt_other: "✏️ 其他（输入回答）"
     prompt_expired: ⌛ 该提示已不再等待回答。请以普通消息发送您的回复。
+  feishu:
+    clarify:
+      title: "Hermes 需要你的输入"
+      other: "✏️ 其他（输入回答）"
+      awaiting_typed: "等待 {user} 输入回答…"
+    picker:
+      apply_error: "应用所选项时出错：{error}"
+    approval:
+      action_session: "本会话"
+      action_always: "始终"
+      resolved_once: "已批准一次"
+      resolved_session: "已批准本会话"
+      resolved_always: "已永久批准"
+      resolved_deny: "已拒绝"
+      resolved_fallback: "已处理"
+      resolved_by_user: "{icon} **{label}**（由 {user}）"
+    update_prompt:
+      title: "☤ 更新需要你的输入"
+      default_hint: "\n\n默认值：`{default}`"
+      answer_yes: "✓ 是"
+      answer_no: "✗ 否"
+      word_yes: "是"
+      word_no: "否"
+      answered_title: "{icon} 更新提示已回答：{answer}"
+      answered_by: "由 **{user}** 回答"
+    media:
+      gif_downgraded: "[GIF 已降级为文件]"
+      gif_downgraded_caption: "[GIF 已降级为文件]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔思考中"
+      done: "🥳完成"
+  weixin:
+    voice_as_attachment: "[语音消息作为附件]"
+  wecom:
+    media:
+      kind_image: "图片"
+      kind_video: "视频"
+      kind_voice: "语音"
+      file_too_large: "文件大小 {size_mb}MB 超过了企业微信允许的最大限制 20MB，无法发送。请尝试压缩文件或减小文件大小。"
+      voice_format_downgraded: "语音格式 {content_type} 不支持，企微仅支持 AMR 格式，已转为文件格式发送"
+      size_downgraded: "{label}大小 {size_mb}MB 超过 {cap} 限制，已转为文件格式发送"
 slash:
   folded:
     goal-add: "为当前目标添加或管理附加标准"

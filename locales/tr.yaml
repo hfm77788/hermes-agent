@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "İptal"
     prompt_other: "✏️ Diğer (yanıt yazın)"
     prompt_expired: ⌛ Bu istem artık yanıt beklemiyor. Yanıtınızı normal bir mesaj olarak gönderin.
+  feishu:
+    clarify:
+      title: "Hermes girdinize ihtiyaç duyuyor"
+      other: "✏️ Diğer (yanıt yazın)"
+      awaiting_typed: "{user} kullanıcısının yazılı yanıtı bekleniyor…"
+    picker:
+      apply_error: "Seçim uygulanırken hata: {error}"
+    approval:
+      action_session: "Oturum"
+      action_always: "Her zaman"
+      resolved_once: "Bir kez onaylandı"
+      resolved_session: "Oturum için onaylandı"
+      resolved_always: "Kalıcı olarak onaylandı"
+      resolved_deny: "Reddedildi"
+      resolved_fallback: "Sonuçlandırıldı"
+      resolved_by_user: "{icon} **{label}** — {user}"
+    update_prompt:
+      title: "☤ Güncelleme Girdinizi Bekliyor"
+      default_hint: "\n\nVarsayılan: `{default}`"
+      answer_yes: "✓ Evet"
+      answer_no: "✗ Hayır"
+      word_yes: "Evet"
+      word_no: "Hayır"
+      answered_title: "{icon} Güncelleme istemi yanıtlandı: {answer}"
+      answered_by: "**{user}** yanıtladı"
+    media:
+      gif_downgraded: "[GIF dosyaya dönüştürüldü]"
+      gif_downgraded_caption: "[GIF dosyaya dönüştürüldü]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Düşünüyor"
+      done: "🥳Tamamlandı"
+  weixin:
+    voice_as_attachment: "[ek olarak sesli mesaj]"
+  wecom:
+    media:
+      kind_image: "Görüntü"
+      kind_video: "Video"
+      kind_voice: "Sesli mesaj"
+      file_too_large: "Dosya boyutu ({size_mb}MB) WeCom'un 20MB sınırını aşıyor ve gönderilemiyor. Dosyayı sıkıştırmayı veya boyutunu küçültmeyi deneyin."
+      voice_format_downgraded: "{content_type} ses biçimi desteklenmiyor (WeCom yalnızca AMR kabul eder); bunun yerine dosya olarak gönderildi."
+      size_downgraded: "{label} boyutu ({size_mb}MB) {cap} sınırını aşıyor; bunun yerine dosya olarak gönderildi."
 slash:
   folded:
     goal-add: "Aktif hedefe ek ölçütler ekle veya yönet"

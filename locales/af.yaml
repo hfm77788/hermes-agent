@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "Kanselleer"
     prompt_other: "✏️ Ander (tik antwoord)"
     prompt_expired: ⌛ Daardie navraag wag nie meer op 'n antwoord nie. Stuur jou antwoord as 'n gewone boodskap.
+  feishu:
+    clarify:
+      title: "Hermes het jou insette nodig"
+      other: "✏️ Ander (tik antwoord)"
+      awaiting_typed: "Wag vir getikte antwoord van {user}…"
+    picker:
+      apply_error: "Fout met toepassing van keuse: {error}"
+    approval:
+      action_session: "Sessie"
+      action_always: "Altyd"
+      resolved_once: "Eenmalig goedgekeur"
+      resolved_session: "Vir sessie goedgekeur"
+      resolved_always: "Permanent goedgekeur"
+      resolved_deny: "Geweier"
+      resolved_fallback: "Afgehandel"
+      resolved_by_user: "{icon} **{label}** deur {user}"
+    update_prompt:
+      title: "☤ Opdatering het jou insette nodig"
+      default_hint: "\n\nVerstek: `{default}`"
+      answer_yes: "✓ Ja"
+      answer_no: "✗ Nee"
+      word_yes: "Ja"
+      word_no: "Nee"
+      answered_title: "{icon} Opdateringsprompt beantwoord: {answer}"
+      answered_by: "Beantwoord deur **{user}**"
+    media:
+      gif_downgraded: "[GIF as lêer gestuur]"
+      gif_downgraded_caption: "[GIF as lêer gestuur]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Dink"
+      done: "🥳Klaar"
+  weixin:
+    voice_as_attachment: "[stemboodskap as aanhegsel]"
+  wecom:
+    media:
+      kind_image: "Beeld"
+      kind_video: "Video"
+      kind_voice: "Stemboodskap"
+      file_too_large: "Lêergrootte {size_mb}MB oorskry WeCom se limiet van 20MB en kan nie gestuur word nie. Probeer die lêer saampers of kleiner maak."
+      voice_format_downgraded: "Stemformaat {content_type} word nie ondersteun nie (WeCom aanvaar slegs AMR); eerder as 'n lêer gestuur."
+      size_downgraded: "{label}-grootte {size_mb}MB oorskry die limiet van {cap}; eerder as 'n lêer gestuur."
 slash:
   folded:
     goal-add: "Voeg ekstra kriteria by die aktiewe doelwit of bestuur dit"

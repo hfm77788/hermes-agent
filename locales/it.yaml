@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "Annulla"
     prompt_other: "✏️ Altro (digita)"
     prompt_expired: ⌛ Quella richiesta non attende più una risposta. Invia la tua risposta come messaggio normale.
+  feishu:
+    clarify:
+      title: "Hermes ha bisogno del tuo contributo"
+      other: "✏️ Altro (digita)"
+      awaiting_typed: "In attesa della risposta digitata da {user}…"
+    picker:
+      apply_error: "Errore nell'applicare la selezione: {error}"
+    approval:
+      action_session: "Sessione"
+      action_always: "Sempre"
+      resolved_once: "Approvato una volta"
+      resolved_session: "Approvato per la sessione"
+      resolved_always: "Approvato in modo permanente"
+      resolved_deny: "Negato"
+      resolved_fallback: "Risolto"
+      resolved_by_user: "{icon} **{label}** da {user}"
+    update_prompt:
+      title: "☤ L'aggiornamento richiede il tuo input"
+      default_hint: "\n\nPredefinito: `{default}`"
+      answer_yes: "✓ Sì"
+      answer_no: "✗ No"
+      word_yes: "Sì"
+      word_no: "No"
+      answered_title: "{icon} Risposta alla richiesta di aggiornamento: {answer}"
+      answered_by: "Risposta di **{user}**"
+    media:
+      gif_downgraded: "[GIF convertita in file]"
+      gif_downgraded_caption: "[GIF convertita in file]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Sto ragionando"
+      done: "🥳Fatto"
+  weixin:
+    voice_as_attachment: "[messaggio vocale come allegato]"
+  wecom:
+    media:
+      kind_image: "Immagine"
+      kind_video: "Video"
+      kind_voice: "Messaggio vocale"
+      file_too_large: "La dimensione del file ({size_mb}MB) supera il limite di 20MB di WeCom e non può essere inviato. Prova a comprimere il file o a ridurne la dimensione."
+      voice_format_downgraded: "Il formato vocale {content_type} non è supportato (WeCom accetta solo AMR); inviato come file."
+      size_downgraded: "{label}: la dimensione di {size_mb}MB supera il limite di {cap}; inviato come file."
 slash:
   folded:
     goal-add: "Aggiungi o gestisci criteri aggiuntivi sull'obiettivo attivo"

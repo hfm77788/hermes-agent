@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "Abbrechen"
     prompt_other: "✏️ Eigene Antwort"
     prompt_expired: ⌛ Diese Abfrage wartet nicht mehr auf eine Antwort. Senden Sie Ihre Antwort als normale Nachricht.
+  feishu:
+    clarify:
+      title: "Hermes benötigt Ihre Eingabe"
+      other: "✏️ Eigene Antwort"
+      awaiting_typed: "Warte auf eingegebene Antwort von {user}…"
+    picker:
+      apply_error: "Fehler beim Anwenden der Auswahl: {error}"
+    approval:
+      action_session: "Sitzung"
+      action_always: "Dauerhaft"
+      resolved_once: "Einmalig genehmigt"
+      resolved_session: "Für diese Sitzung genehmigt"
+      resolved_always: "Dauerhaft genehmigt"
+      resolved_deny: "Abgelehnt"
+      resolved_fallback: "Beantwortet"
+      resolved_by_user: "{icon} **{label}** von {user}"
+    update_prompt:
+      title: "☤ Update benötigt Ihre Eingabe"
+      default_hint: "\n\nStandard: `{default}`"
+      answer_yes: "✓ Ja"
+      answer_no: "✗ Nein"
+      word_yes: "Ja"
+      word_no: "Nein"
+      answered_title: "{icon} Update-Abfrage beantwortet: {answer}"
+      answered_by: "Beantwortet von **{user}**"
+    media:
+      gif_downgraded: "[GIF als Datei gesendet]"
+      gif_downgraded_caption: "[GIF als Datei gesendet]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Denke nach"
+      done: "🥳Fertig"
+  weixin:
+    voice_as_attachment: "[Sprachnachricht als Anhang]"
+  wecom:
+    media:
+      kind_image: "Bild"
+      kind_video: "Video"
+      kind_voice: "Sprachnachricht"
+      file_too_large: "Die Dateigröße von {size_mb}MB überschreitet das 20-MB-Limit von WeCom und kann nicht gesendet werden. Versuchen Sie, die Datei zu komprimieren oder zu verkleinern."
+      voice_format_downgraded: "Das Sprachformat {content_type} wird nicht unterstützt (WeCom akzeptiert nur AMR); stattdessen als Datei gesendet."
+      size_downgraded: "{label}-Größe von {size_mb}MB überschreitet das Limit von {cap}; stattdessen als Datei gesendet."
 slash:
   folded:
     goal-add: "Zusätzliche Kriterien zum aktiven Ziel hinzufügen oder verwalten"

@@ -1556,6 +1556,53 @@ platform:
     confirm_cancel: "Cancel"
     prompt_other: "✏️ Other (type answer)"
     prompt_expired: "⌛ That prompt is no longer waiting for an answer. Send your reply as a normal message."
+  feishu:
+    clarify:
+      title: "Hermes needs your input"
+      other: "✏️ Other (type answer)"
+      awaiting_typed: "Awaiting typed response from {user}…"
+    picker:
+      apply_error: "Error applying selection: {error}"
+    approval:
+      # Feishu keeps shorter button words than the shared card (emoji prefixes are added in code).
+      action_session: "Session"
+      action_always: "Always"
+      resolved_once: "Approved once"
+      resolved_session: "Approved for session"
+      resolved_always: "Approved permanently"
+      resolved_deny: "Denied"
+      resolved_fallback: "Resolved"
+      resolved_by_user: "{icon} **{label}** by {user}"
+    update_prompt:
+      title: "☤ Update Needs Your Input"
+      default_hint: "\n\nDefault: `{default}`"
+      answer_yes: "✓ Yes"
+      answer_no: "✗ No"
+      word_yes: "Yes"
+      word_no: "No"
+      answered_title: "{icon} Update prompt answered: {answer}"
+      answered_by: "Answered by **{user}**"
+    media:
+      gif_downgraded: "[GIF downgraded to file]"
+      gif_downgraded_caption: "[GIF downgraded to file]\n{caption}"
+
+  dingtalk:
+    emotion:
+      thinking: "🤔Thinking"
+      done: "🥳Done"
+
+  weixin:
+    voice_as_attachment: "[voice message as attachment]"
+  wecom:
+    media:
+      # Shipped in Chinese before i18n; zh.yaml keeps that original text.
+      kind_image: "Image"
+      kind_video: "Video"
+      kind_voice: "Voice message"
+      file_too_large: "File size {size_mb}MB exceeds WeCom's 20MB limit and cannot be sent. Try compressing the file or reducing its size."
+      voice_format_downgraded: "Voice format {content_type} is not supported (WeCom only accepts AMR); sent as a file instead."
+      size_downgraded: "{label} size {size_mb}MB exceeds the {cap} limit; sent as a file instead."
+
 slash:
   folded:
     goal-add: "Add or manage extra criteria on the active goal"
@@ -2142,9 +2189,9 @@ cli:
     label_disabled: "disabled"
     label_yes: "yes"
     label_no: "no"
-    label_on:                 "on"
-    label_off:                "off"
-    label_on_upper:          "ON"
+    label_on: "on"
+    label_off: "off"
+    label_on_upper: "ON"
     label_off_upper: "OFF"
     label_value: "{label}: {value}"
     just_now: "just now"

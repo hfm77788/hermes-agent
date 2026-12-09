@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "Cancelar"
     prompt_other: "✏️ Otra (escribir respuesta)"
     prompt_expired: ⌛ Esa solicitud ya no espera respuesta. Envía tu respuesta como un mensaje normal.
+  feishu:
+    clarify:
+      title: "Hermes necesita tu respuesta"
+      other: "✏️ Otra (escribir respuesta)"
+      awaiting_typed: "Esperando la respuesta escrita de {user}…"
+    picker:
+      apply_error: "Error al aplicar la selección: {error}"
+    approval:
+      action_session: "Sesión"
+      action_always: "Siempre"
+      resolved_once: "Aprobado una vez"
+      resolved_session: "Aprobado para la sesión"
+      resolved_always: "Aprobado permanentemente"
+      resolved_deny: "Denegado"
+      resolved_fallback: "Resuelto"
+      resolved_by_user: "{icon} **{label}** por {user}"
+    update_prompt:
+      title: "☤ La actualización necesita tu respuesta"
+      default_hint: "\n\nPredeterminado: `{default}`"
+      answer_yes: "✓ Sí"
+      answer_no: "✗ No"
+      word_yes: "Sí"
+      word_no: "No"
+      answered_title: "{icon} Pregunta de actualización respondida: {answer}"
+      answered_by: "Respondida por **{user}**"
+    media:
+      gif_downgraded: "[GIF convertido a archivo]"
+      gif_downgraded_caption: "[GIF convertido a archivo]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Pensando"
+      done: "🥳Listo"
+  weixin:
+    voice_as_attachment: "[mensaje de voz como adjunto]"
+  wecom:
+    media:
+      kind_image: "Imagen"
+      kind_video: "Video"
+      kind_voice: "Mensaje de voz"
+      file_too_large: "El archivo pesa {size_mb}MB y supera el límite de 20MB de WeCom, así que no se puede enviar. Prueba comprimirlo o reducir su tamaño."
+      voice_format_downgraded: "El formato de voz {content_type} no es compatible (WeCom solo acepta AMR); se envió como archivo."
+      size_downgraded: "{label} pesa {size_mb}MB y supera el límite de {cap}; se envió como archivo."
 slash:
   folded:
     goal-add: "Añadir o gestionar criterios adicionales del objetivo activo"

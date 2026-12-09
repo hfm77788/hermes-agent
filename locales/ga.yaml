@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "Cealaigh"
     prompt_other: "✏️ Eile (clóscríobh freagra)"
     prompt_expired: ⌛ Níl an leid sin ag fanacht le freagra a thuilleadh. Seol do fhreagra mar ghnáth-theachtaireacht.
+  feishu:
+    clarify:
+      title: "Tá d'ionchur de dhíth ar Hermes"
+      other: "✏️ Eile (clóscríobh freagra)"
+      awaiting_typed: "Ag fanacht le freagra clóscríofa ó {user}…"
+    picker:
+      apply_error: "Earráid agus an rogha á cur i bhfeidhm: {error}"
+    approval:
+      action_session: "Seisiún"
+      action_always: "I gcónaí"
+      resolved_once: "Ceadaithe uair amháin"
+      resolved_session: "Ceadaithe don seisiún"
+      resolved_always: "Ceadaithe go buan"
+      resolved_deny: "Diúltaithe"
+      resolved_fallback: "Réitithe"
+      resolved_by_user: "{icon} **{label}** ag {user}"
+    update_prompt:
+      title: "☤ Tá d'Ionchur de Dhíth ar an Nuashonrú"
+      default_hint: "\n\nRéamhshocrú: `{default}`"
+      answer_yes: "✓ Tá"
+      answer_no: "✗ Níl"
+      word_yes: "Tá"
+      word_no: "Níl"
+      answered_title: "{icon} Leid nuashonraithe freagraithe: {answer}"
+      answered_by: "Freagraithe ag **{user}**"
+    media:
+      gif_downgraded: "[GIF íosghrádaithe go comhad]"
+      gif_downgraded_caption: "[GIF íosghrádaithe go comhad]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Ag smaoineamh"
+      done: "🥳Déanta"
+  weixin:
+    voice_as_attachment: "[teachtaireacht ghutha mar cheangaltán]"
+  wecom:
+    media:
+      kind_image: "Íomhá"
+      kind_video: "Físeán"
+      kind_voice: "Teachtaireacht ghutha"
+      file_too_large: "Sáraíonn méid an chomhaid {size_mb}MB teorainn 20MB WeCom agus ní féidir é a sheoladh. Bain triail as an gcomhad a dhlúthú nó a mhéid a laghdú."
+      voice_format_downgraded: "Ní thacaítear leis an bhformáid ghutha {content_type} (ní ghlacann WeCom ach le AMR); seoladh mar chomhad ina ionad."
+      size_downgraded: "Sáraíonn méid {label} {size_mb}MB an teorainn {cap}; seoladh mar chomhad ina ionad."
 slash:
   folded:
     goal-add: "Cuir critéir bhreise leis an sprioc ghníomhach nó bainistigh iad"

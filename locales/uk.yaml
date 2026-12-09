@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "Скасувати"
     prompt_other: "✏️ Інше (ввести відповідь)"
     prompt_expired: ⌛ Цей запит більше не очікує відповіді. Надішліть відповідь звичайним повідомленням.
+  feishu:
+    clarify:
+      title: "Hermes потребує вашої відповіді"
+      other: "✏️ Інше (ввести відповідь)"
+      awaiting_typed: "Очікуємо текстову відповідь від {user}…"
+    picker:
+      apply_error: "Помилка застосування вибору: {error}"
+    approval:
+      action_session: "На сеанс"
+      action_always: "Завжди"
+      resolved_once: "Схвалено один раз"
+      resolved_session: "Схвалено на сеанс"
+      resolved_always: "Схвалено назавжди"
+      resolved_deny: "Відхилено"
+      resolved_fallback: "Вирішено"
+      resolved_by_user: "{icon} **{label}** — {user}"
+    update_prompt:
+      title: "☤ Оновлення потребує вашої відповіді"
+      default_hint: "\n\nЗа замовчуванням: `{default}`"
+      answer_yes: "✓ Так"
+      answer_no: "✗ Ні"
+      word_yes: "Так"
+      word_no: "Ні"
+      answered_title: "{icon} Відповідь на запит оновлення: {answer}"
+      answered_by: "Відповів(ла) **{user}**"
+    media:
+      gif_downgraded: "[GIF надіслано як файл]"
+      gif_downgraded_caption: "[GIF надіслано як файл]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Думаю"
+      done: "🥳Готово"
+  weixin:
+    voice_as_attachment: "[голосове повідомлення як вкладення]"
+  wecom:
+    media:
+      kind_image: "Зображення"
+      kind_video: "Відео"
+      kind_voice: "Голосове повідомлення"
+      file_too_large: "Розмір файлу {size_mb} МБ перевищує ліміт WeCom у 20 МБ, тому надіслати його не можна. Спробуйте стиснути файл або зменшити його розмір."
+      voice_format_downgraded: "Формат голосу {content_type} не підтримується (WeCom приймає лише AMR); надіслано як файл."
+      size_downgraded: "{label}: розмір {size_mb} МБ перевищує ліміт {cap}; надіслано як файл."
 slash:
   folded:
     goal-add: "Додати або керувати додатковими критеріями активної цілі"

@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "取消"
     prompt_other: "✏️ 其他（輸入答案）"
     prompt_expired: ⌛ 該提示已不再等待回答。請以一般訊息傳送您的回覆。
+  feishu:
+    clarify:
+      title: "Hermes 需要你的輸入"
+      other: "✏️ 其他（輸入答案）"
+      awaiting_typed: "等待 {user} 輸入回應…"
+    picker:
+      apply_error: "套用選擇時發生錯誤：{error}"
+    approval:
+      action_session: "本次工作階段"
+      action_always: "永久"
+      resolved_once: "已批准一次"
+      resolved_session: "已於本次工作階段批准"
+      resolved_always: "已永久批准"
+      resolved_deny: "已拒絕"
+      resolved_fallback: "已處理"
+      resolved_by_user: "{icon} **{label}**，由 {user} 操作"
+    update_prompt:
+      title: "☤ 更新需要你的輸入"
+      default_hint: "\n\n預設：`{default}`"
+      answer_yes: "✓ 是"
+      answer_no: "✗ 否"
+      word_yes: "是"
+      word_no: "否"
+      answered_title: "{icon} 更新提示已回答：{answer}"
+      answered_by: "由 **{user}** 回答"
+    media:
+      gif_downgraded: "[GIF 已降級為檔案]"
+      gif_downgraded_caption: "[GIF 已降級為檔案]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔思考中"
+      done: "🥳完成"
+  weixin:
+    voice_as_attachment: "[語音訊息作為附件]"
+  wecom:
+    media:
+      kind_image: "圖片"
+      kind_video: "影片"
+      kind_voice: "語音訊息"
+      file_too_large: "檔案大小 {size_mb}MB 超過 WeCom 的 20MB 上限，無法傳送。請嘗試壓縮檔案或縮小其大小。"
+      voice_format_downgraded: "不支援語音格式 {content_type}（WeCom 只接受 AMR）；已改以檔案傳送。"
+      size_downgraded: "{label}大小 {size_mb}MB 超過 {cap} 上限；已改以檔案傳送。"
 slash:
   folded:
     goal-add: "為目前目標新增或管理額外條件"

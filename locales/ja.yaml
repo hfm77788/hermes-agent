@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "キャンセル"
     prompt_other: "✏️ その他（回答を入力）"
     prompt_expired: ⌛ このプロンプトはもう回答を待っていません。通常のメッセージとして返信を送ってください。
+  feishu:
+    clarify:
+      title: "Hermes が入力を求めています"
+      other: "✏️ その他（回答を入力）"
+      awaiting_typed: "{user} からの入力を待っています…"
+    picker:
+      apply_error: "選択の適用エラー: {error}"
+    approval:
+      action_session: "セッション中"
+      action_always: "常に"
+      resolved_once: "一度だけ承認"
+      resolved_session: "セッション中は承認"
+      resolved_always: "永続的に承認"
+      resolved_deny: "拒否"
+      resolved_fallback: "処理済み"
+      resolved_by_user: "{icon} {user} が **{label}**"
+    update_prompt:
+      title: "☤ アップデートに入力が必要です"
+      default_hint: "\n\nデフォルト: `{default}`"
+      answer_yes: "✓ はい"
+      answer_no: "✗ いいえ"
+      word_yes: "はい"
+      word_no: "いいえ"
+      answered_title: "{icon} アップデートプロンプトに回答しました: {answer}"
+      answered_by: "**{user}** が回答"
+    media:
+      gif_downgraded: "[GIF をファイルとして送信]"
+      gif_downgraded_caption: "[GIF をファイルとして送信]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔考え中"
+      done: "🥳完了"
+  weixin:
+    voice_as_attachment: "[音声メッセージを添付ファイルとして送信]"
+  wecom:
+    media:
+      kind_image: "画像"
+      kind_video: "動画"
+      kind_voice: "音声メッセージ"
+      file_too_large: "ファイルサイズ {size_mb}MB が WeCom の上限 20MB を超えているため送信できません。ファイルを圧縮するか、サイズを小さくしてください。"
+      voice_format_downgraded: "音声形式 {content_type} はサポートされていません（WeCom は AMR のみ対応）。代わりにファイルとして送信しました。"
+      size_downgraded: "{label}のサイズ {size_mb}MB が上限 {cap} を超えています。代わりにファイルとして送信しました。"
 slash:
   folded:
     goal-add: "アクティブな目標に追加の条件を追加または管理"

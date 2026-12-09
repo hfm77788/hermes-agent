@@ -1489,6 +1489,48 @@ platform:
     confirm_cancel: "Cancelar"
     prompt_other: "✏️ Outro (digitar resposta)"
     prompt_expired: ⌛ Essa solicitação não está mais aguardando resposta. Envie sua resposta como uma mensagem normal.
+  feishu:
+    clarify:
+      title: "O Hermes precisa da sua resposta"
+      other: "✏️ Outro (digitar resposta)"
+      awaiting_typed: "Aguardando resposta digitada de {user}…"
+    picker:
+      apply_error: "Erro ao aplicar a seleção: {error}"
+    approval:
+      action_session: "Sessão"
+      action_always: "Sempre"
+      resolved_once: "Aprovado uma vez"
+      resolved_session: "Aprovado para a sessão"
+      resolved_always: "Aprovado permanentemente"
+      resolved_deny: "Negado"
+      resolved_fallback: "Resolvido"
+      resolved_by_user: "{icon} **{label}** por {user}"
+    update_prompt:
+      title: "☤ A atualização precisa da sua resposta"
+      default_hint: "\n\nPadrão: `{default}`"
+      answer_yes: "✓ Sim"
+      answer_no: "✗ Não"
+      word_yes: "Sim"
+      word_no: "Não"
+      answered_title: "{icon} Pergunta da atualização respondida: {answer}"
+      answered_by: "Respondido por **{user}**"
+    media:
+      gif_downgraded: "[GIF convertido em arquivo]"
+      gif_downgraded_caption: "[GIF convertido em arquivo]\n{caption}"
+  dingtalk:
+    emotion:
+      thinking: "🤔Pensando"
+      done: "🥳Concluído"
+  weixin:
+    voice_as_attachment: "[mensagem de voz como anexo]"
+  wecom:
+    media:
+      kind_image: "Imagem"
+      kind_video: "Vídeo"
+      kind_voice: "Mensagem de voz"
+      file_too_large: "O tamanho do arquivo, {size_mb}MB, excede o limite de 20MB do WeCom e não pode ser enviado. Tente comprimir o arquivo ou reduzir seu tamanho."
+      voice_format_downgraded: "O formato de voz {content_type} não é suportado (o WeCom só aceita AMR); enviado como arquivo."
+      size_downgraded: "{label} com {size_mb}MB excede o limite de {cap}; enviado como arquivo."
 slash:
   folded:
     goal-add: "Adicionar ou gerenciar critérios extras no objetivo ativo"
