@@ -258,10 +258,16 @@ class Platform(Enum):
     MATRIX = "matrix"
     EMAIL = "email"
     SMS = "sms"
+    DINGTALK = "dingtalk"
     API_SERVER = "api_server"
     WEBHOOK = "webhook"
     MSGRAPH_WEBHOOK = "msgraph_webhook"
+    FEISHU = "feishu"
+    WECOM = "wecom"
+    WECOM_CALLBACK = "wecom_callback"
+    WEIXIN = "weixin"
     BLUEBUBBLES = "bluebubbles"
+    QQBOT = "qqbot"
     RELAY = "relay"  # generic relay adapter fronted by the connector (EXPERIMENTAL)
 
     @classmethod
@@ -353,7 +359,7 @@ _BUILTIN_PLATFORM_VALUES = frozenset(m.value for m in Platform.__members__.value
 # profile's port-binder is built in shared-listener mode and served at /p/<profile>/<path> on the
 # default's listener (gateway/platforms/shared_ingress.py); api_server/webhook are mirrored there.
 PORT_BINDING_PLATFORM_VALUES = frozenset({
-    "webhook", "api_server", "msgraph_webhook",
+    "webhook", "api_server", "msgraph_webhook", "feishu", "wecom_callback",
     "bluebubbles", "sms", "whatsapp_cloud", "line", "teams",
 })
 # Port-binders whose /p/<profile>/ surface is a MIRROR served by the default's own adapter; a secondary
@@ -396,6 +402,10 @@ def _plugin_platform_trait(platform_value: str, home: Optional[Path], discover: 
         return read(None)
 
 
+# Platforms that only bind in one connection mode (Feishu's default websocket mode is outbound).
+PORT_BINDING_CONDITIONAL_MODES: dict[str, str] = {"feishu": "webhook"}
+
+
 def platform_binds_port(platform_value: str, extra: Optional[dict] = None, *, home: Optional[Path] = None,
                         discover: bool = False) -> bool:
     """True when *platform_value* actually binds a port for *extra* config: a core port-binder above, or a
@@ -403,7 +413,10 @@ def platform_binds_port(platform_value: str, extra: Optional[dict] = None, *, ho
     :func:`_plugin_platform_trait`) whose ``PlatformEntry.binds_port_fn`` says so for *extra* (e.g. only in its
     webhook connection mode), else that declares a ``listen_port``."""
     if platform_value in PORT_BINDING_PLATFORM_VALUES:
-        return True
+        expected_mode = PORT_BINDING_CONDITIONAL_MODES.get(platform_value)
+        if expected_mode is None:
+            return True
+        return str((extra or {}).get("connection_mode", "websocket")).strip().lower() == expected_mode
 
     def read(entry) -> bool:
         binds = getattr(entry, "binds_port_fn", None)

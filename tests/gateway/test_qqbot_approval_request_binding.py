@@ -1,6 +1,6 @@
 """A QQBot approval card resolves the request it was rendered for, not the session's oldest (#124974).
 
-Drives the real ``tools.approval`` queue through ``send_exec_approval``'s keyboard and the adapter's
+Drives the real ``approval.gate`` queue through ``send_exec_approval``'s keyboard and the adapter's
 ``_default_interaction_dispatch``; nothing on the approval side is faked.
 """
 
