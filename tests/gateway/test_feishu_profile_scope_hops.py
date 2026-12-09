@@ -96,7 +96,10 @@ def test_drive_comment_agent_turn_binds_the_unscoped_launch_profile(tmp_path):
     seen = {}
 
     @contextmanager
-    def _launch_scope():
+    def _launch_scope(*_args, **_kwargs):
+        # v1.0.0 binds the async launch scope through launch_profile_runtime_scope(home,
+        # prepared=...), so that is the seam under test now; the old sync entry point is gone
+        # from this path.
         home_token = set_hermes_home_override(str(launch_home))
         secret_token = set_secret_scope({"FEISHU_PROBE_TOKEN": "launch-value"})
         try:
@@ -116,7 +119,7 @@ def test_drive_comment_agent_turn_binds_the_unscoped_launch_profile(tmp_path):
     })
     set_multiplex_active(True)
     try:
-        with patch("tui_gateway.launch_profile_policy.launch_profile_scope_if_multiplexed", _launch_scope), \
+        with patch("tui_gateway.launch_profile_policy.launch_profile_runtime_scope", _launch_scope), \
              patch.object(rules, "load_config", return_value=object()), \
              patch.object(rules, "resolve_rule", return_value=rules.ResolvedCommentRule(True, "allowlist", frozenset(), "top")), \
              patch.object(rules, "has_wiki_keys", return_value=False), \

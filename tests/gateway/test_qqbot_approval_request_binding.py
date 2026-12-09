@@ -22,7 +22,7 @@ def _queue(n):
     from approval import gate as approval
     entries = []
     for i in range(n):
-        from tools.approval_gateway_wait import _ApprovalEntry
+        from approval.gateway_wait import _ApprovalEntry
         entry = _ApprovalEntry({"command": f"cmd-{i}", "description": "d"})
         with approval._lock:
             approval._gateway_queues.setdefault(SESSION, []).append(entry)

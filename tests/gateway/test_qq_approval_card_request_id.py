@@ -23,7 +23,7 @@ def _qq():
 
 def _queue(monkeypatch, *request_ids):
     from approval import gate as approval
-    from tools.approval_gateway_wait import _ApprovalEntry
+    from approval.gateway_wait import _ApprovalEntry
 
     entries = [_ApprovalEntry({"request_id": rid}) for rid in request_ids]
     monkeypatch.setitem(approval._gateway_queues, SK, list(entries))
@@ -125,7 +125,7 @@ def test_a_card_tap_checks_and_settles_in_one_step(monkeypatch):
     """Nothing can join the queue between a tap's check and its settle: an id-less tap that found no
     pending request never settles a Deny-only one enqueued right after the check."""
     from approval import gate as approval
-    from tools.approval_gateway_wait import _ApprovalEntry
+    from approval.gateway_wait import _ApprovalEntry
 
     monkeypatch.delitem(approval._gateway_queues, SK, raising=False)
     late = _ApprovalEntry({"request_id": "b"})
