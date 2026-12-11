@@ -97,6 +97,7 @@ def redact_credential_store_lines(text: str, mask, should_redact) -> str:
 
     def _netrc_sub(m):
         line, out, pos, keyword, prev = m.group(2), [], 0, None, None
+        from agent.redact import _is_generated_sentinel
         for tok in _NETRC_TOKEN_RE.finditer(line):
             value = tok.group(0)
             # The token after a keyword is its value, so ``login password password X`` masks X. A non-keyword
@@ -104,7 +105,7 @@ def redact_credential_store_lines(text: str, mask, should_redact) -> str:
             secret = keyword == "password" or (prev == "password" and value not in _NETRC_KEYWORDS)
             # A bare ``=``/``:`` is an INI ``password = x`` line, left to the INI pass; ``:x`` is a password.
             bare = value.lstrip("=:")  # ``=«redacted-secret»``: the INI pass already masked ``password =x``
-            if secret and bare and bare != "***" and not bare.startswith("«redacted"):
+            if secret and bare and bare != "***" and not _is_generated_sentinel(bare):
                 out.append(line[pos:tok.start()] + mask(value))
                 pos = tok.end()
             keyword = None if keyword else value if value in _NETRC_KEYWORDS else None
