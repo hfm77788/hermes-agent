@@ -474,10 +474,11 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
     # a code snippet, not a leaked secret value.
     if _ENV_LOOKUP_VALUE_RE.match(value):
         return False
-    # An earlier pass already masked this value (``***`` or the ``«redacted:…»`` sentinel). Masking it
+    # An earlier pass already masked this value (``***`` or OUR OWN sentinel). Masking it
     # again only erases what the sentinel deliberately kept — the vendor label (``Digest ***`` →
-    # ``***``, ``«redacted:ghp_…»`` → ``«redacted-secret»``). Same guard _redact_python_repr_fields uses.
-    if value == "***" or value.startswith("«redacted"):
+    # ``***``, ``«redacted:ghp_…»`` → ``«redacted-secret»``). Round-2 review B-03: membership is
+    # exact, so ``«redacted:`` + smuggled text + ``…»`` is still masked like any other value.
+    if value == "***" or _is_generated_sentinel(value):
         return False
     # ``redact_secrets: true`` is configuration state, not a credential: masking a boolean/null
     # literal under a secret-named key corrupts the config view the agent copies back (#142574).
@@ -946,12 +947,17 @@ def _mask_token(token: str) -> str:
 # Output of an earlier pass: masking it again would erase the kind it keeps visible. Only a
 # value that IS a marker is skipped; ``***MyRealPass9`` or ``"«redacted:ghp_…» tail"`` still
 # carries cleartext. An unquoted ``[REDACTED PRIVATE KEY]`` reaches here cut at its space.
-_REDACTION_MARKER_RE = re.compile(r"\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED(?: PRIVATE KEY\])?")
+# Round-2 review B-03: the sentinel branch is EXACT set membership, never ``«redacted`` +
+# anything + ``…»`` — a hand-made wrapper claiming to be our marker must still get masked,
+# or the text inside it passes for redacted output on its way to a log, an egress or a file.
+_REDACTION_MARKER_RE = re.compile(r"\*{3}|\[REDACTED(?: PRIVATE KEY\])?")
 
 
 def _is_redaction_marker(match: "re.Match[str]", value: str) -> bool:
     if value == "[REDACTED":
         return match.string.startswith(" PRIVATE KEY]", match.end("value"))
+    if _is_generated_sentinel(value):
+        return True
     return _REDACTION_MARKER_RE.fullmatch(value) is not None
 
 
@@ -1112,8 +1118,12 @@ def is_secret_field_name(key: object) -> bool:
     return isinstance(key, str) and _is_python_repr_secret_key(key)
 
 
-def _redact_python_repr_fields(text: str) -> str:
-    """Fully mask credential fields in Python mapping ``repr`` output."""
+def _redact_python_repr_fields(text: str, marker: str = "***", read_channel: bool = False) -> str:
+    """Fully mask credential fields in Python mapping ``repr`` output.
+
+    ``marker``/``read_channel`` (round-2 review B-01/B-02): the file-read channel masks with
+    the non-reusable sentinel and keeps a sentinel it already emitted; every other caller
+    keeps the historical ``***`` bytes and the historical re-mask behaviour."""
     def _sub(match: re.Match) -> str:
         key = match.group("key")
         if not _is_python_repr_secret_key(key):
@@ -1135,13 +1145,16 @@ def _redact_python_repr_fields(text: str) -> str:
             return match.group(0)
         # An upstream pass (MCP probe header scrub, _mask_token) already masked this
         # value; re-masking would erase the scheme word it deliberately kept
-        # (``'Authorization': 'Digest ***'`` → ``'***'``).
-        if "***" in value or value.startswith("«redacted:"):
+        # (``'Authorization': 'Digest ***'`` → ``'***'``). Round-2 review B-02/B-03: the
+        # sentinel exemption is EXACT set membership (a forged wrapper is masked), and the
+        # uncolonised ``«redacted-secret»`` form is honoured on the read channel only, so
+        # display bytes stay at the baseline shape.
+        if "***" in value or (_is_generated_sentinel(value) and (read_channel or ":" in value)):
             return match.group(0)
         # Do not retain head/tail characters here: escaped repr atoms can cross
         # a slicing boundary and leave an unescaped quote behind. A full mask is
         # parseable for both str and bytes values and leaks no opaque bytes.
-        return f"'{key}'{match.group('sep')}{prefix}{quote}***{quote}"
+        return f"'{key}'{match.group('sep')}{prefix}{quote}{marker}{quote}"
 
     return _PYTHON_REPR_FIELD_RE.sub(_sub, text)
 
@@ -1224,13 +1237,15 @@ def _is_sensitive_url_param(name: str) -> bool:
             or _is_python_repr_secret_key(_JSON_VALUE_SUFFIX_RE.sub("", decoded)))
 
 
-def _redact_strict_url_credentials(text: str) -> str:
+def _redact_strict_url_credentials(text: str, marker: str = "***") -> str:
     """Strict egress-boundary redaction of URL credentials (absolute, relative and
-    network references); preserves keys, separators, public params, hosts, paths."""
+    network references); preserves keys, separators, public params, hosts, paths.
+    ``marker`` is the strict channel's mask text — the read view passes the sentinel so a
+    copied view can't be written back as a reusable star mask (round-2 review B-01)."""
     text = _STRICT_URL_PARAM_RE.sub(
-        lambda m: f"{m.group(1)}{m.group(2)}=***"
+        lambda m: f"{m.group(1)}{m.group(2)}={marker}"
         if _is_sensitive_url_param(m.group(2)) else m.group(0), text)
-    return _STRICT_URL_USERINFO_RE.sub("//***:***@", text)
+    return _STRICT_URL_USERINFO_RE.sub(f"//{marker}:{marker}@", text)
 
 
 def redact_log_urls(text: str) -> str:
@@ -1266,6 +1281,29 @@ def _mask_token_nonreusable(token: str) -> str:
     """
     label = next((sub for sub in _PREFIX_SUBSTRINGS if token.startswith(sub)), "") if token else ""
     return f"«redacted:{label}…»" if label else "«redacted-secret»"
+
+
+# Round-2 review B-03: recognition of our own marker must be EXACT, never a prefix/suffix
+# test — ``«redacted:`` + smuggled secret + ``…»`` would otherwise sail through every pass
+# claiming to be already masked. The set is built from the generator's own output rules, so
+# a value in it can only be text this module produced. Built lazily: _PREFIX_SUBSTRINGS is
+# defined further down this module.
+_GENERATED_SENTINELS: "frozenset[str] | None" = None
+
+
+def _generated_sentinels() -> frozenset:
+    global _GENERATED_SENTINELS
+    if _GENERATED_SENTINELS is None:
+        from agent.redact_secret_sources import REDACTED_SECRET_SOURCE_VALUE
+        _GENERATED_SENTINELS = frozenset(
+            ["«redacted-secret»", REDACTED_SECRET_SOURCE_VALUE]
+            + [f"«redacted:{sub}…»" for sub in _PREFIX_SUBSTRINGS])
+    return _GENERATED_SENTINELS
+
+
+def _is_generated_sentinel(value: str) -> bool:
+    """True only for a complete mask this module's read channel emits."""
+    return value in _generated_sentinels()
 
 
 def _redact_json_string_value(m: re.Match, *, mask=_mask_token) -> str:
@@ -1389,7 +1427,8 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     # Python mapping repr fields ({'API_KEY': '…'}): single-quoted, so the JSON rule
     # above never sees them — the traceback / pytest-introspection leak shape.
     if ":" in text and "'" in text:
-        text = _redact_python_repr_fields(text)
+        text = _redact_python_repr_fields(
+            text, _mask_token_nonreusable("") if mask_nonreusable else "***", mask_nonreusable)
     if ":" in text:
         text = _NUMERIC_FIELD_RE.sub(
             lambda m: _redact_numeric_field(
@@ -1419,12 +1458,17 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     return text
 
 
-def _redact_userinfo_passwords(text: str, mask=None) -> str:
+def _redact_userinfo_passwords(text: str, mask=None, *, preserve_sentinels: bool = False) -> str:
     """Mask the password half of ``scheme://user:pass@host`` userinfo (#125664).
 
     ``mask`` maps the password text to its replacement; the file-read channel passes the
     non-reusable sentinel (a literal-star display view could be written back over the
     password — gov t_53ef344a). Default keeps the historical ``***`` display text.
+
+    ``preserve_sentinels`` (round-2 review B-02/B-03) is the read channel's inert-mask rule:
+    a userinfo that IS a complete mask this module emitted is text, not a credential, and
+    must not be split at the marker's own colon. Only the EXACT generated shapes qualify —
+    a forged ``«redacted:`` + secret + ``…»`` wrapper is still masked like any secret.
 
     #34029's pass-through was about query-string round-trip tokens (magic links, OAuth callbacks,
     pre-signed URLs live in the query, never in userinfo); the userinfo password is a credential —
@@ -1433,10 +1477,11 @@ def _redact_userinfo_passwords(text: str, mask=None) -> str:
     marker = mask or (lambda _password: "***")
 
     def _sub(m):
-        user, sep, password = m.group(2).partition(":")
-        # A complete sentinel from an earlier pass is already a mask, not a password:
-        # re-masking it would deform the marker (gov t_53ef344a review A-06 defense).
-        if password.startswith("\u00abredacted") and password.endswith("\u00bb"):
+        userinfo = m.group(2)
+        if preserve_sentinels and _is_generated_sentinel(userinfo):
+            return m.group(0)
+        user, sep, password = userinfo.partition(":")
+        if preserve_sentinels and (_is_generated_sentinel(user) or _is_generated_sentinel(password)):
             return m.group(0)
         # f-string / Jinja templates and docs samples (``user:{pw}@``, ``user:${TOKEN}@``,
         # ``user:password@``) in prose and logs as much as in code files.
@@ -1490,14 +1535,15 @@ def _redact_url_credentials(text: str, code_file: bool, *, file_read: bool = Fal
     # tokens) — an agent can write that back over the real token; display is unchanged.
     _bare_mask = _mask_token_nonreusable if file_read else _mask_token
     text = _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_bare_mask(m.group(2))}{m.group(3)}", text)
-    return _redact_userinfo_passwords(text, _mask_token_nonreusable if file_read else None)
+    return _redact_userinfo_passwords(
+        text, _mask_token_nonreusable if file_read else None, preserve_sentinels=file_read)
 
 
-def _mask_network_path_userinfo(m) -> str:
+def _mask_network_path_userinfo(m, marker: str = "***") -> str:
     """``//user:pass@host`` without a scheme (#125664 residual); placeholders stay as written."""
     if _is_userinfo_placeholder(m.group(3)):
         return m.group(0)
-    return f"{m.group(1)}{m.group(2)}:***@"
+    return f"{m.group(1)}{m.group(2)}:{marker}@"
 
 
 def _redact_phone(m):
@@ -1569,6 +1615,9 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     # ``secret_file`` is authoritative: a caller that classified the source as secret-bearing must not
     # be silently fail-open because another flag (code_file, or file_read implying it) was also set.
     code_file = (code_file or file_read) and not secret_file
+    # One mask text for every star-hardcoded branch in this entry (round-2 review B-01): the
+    # read view uses the sentinel, all display/log/egress callers keep the historical bytes.
+    _read_marker = _mask_token_nonreusable("") if file_read else "***"
 
     # Key blocks first: a body line holding a token prefix (``gAAAA``) would otherwise be masked into
     # ``gAAAAh...Y2Nj`` and end the partial-key run there, leaving the lines past it visible.
@@ -1620,7 +1669,7 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
             # _redact_userinfo_passwords applies below.
             if _is_userinfo_placeholder(password):
                 return m.group(0)
-            return f"{m.group(1)}={m.group(2)}{m.group(3)}:***{m.group(2)}"
+            return f"{m.group(1)}={m.group(2)}{m.group(3)}:{_read_marker}{m.group(2)}"
         text = _BASIC_PAIR_ASSIGN_RE.sub(_basic_pair, text)
 
     if _AUTH_GATE_RE.search(text):  # cheapest gate over every casing
@@ -1635,9 +1684,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     if ":" in text:
         # R1 parity (gov t_53ef344a re-open): header/cookie read views must not hand back a
         # reusable star mask either; display and log channels keep the historical text.
-        _hdr_marker = _mask_token_nonreusable("") if file_read else "***"
-        text = redact_header_credentials(text, _hdr_marker)
-        text = _TELEGRAM_RE.sub(lambda m: _redact_telegram_token(m, _hdr_marker), text)
+        text = redact_header_credentials(text, _read_marker)
+        text = _TELEGRAM_RE.sub(lambda m: _redact_telegram_token(m, _read_marker), text)
 
     # Database connection string passwords. With code_file=True, a password group that is a pure ``{...}``
     # brace expression is an f-string template reference (e.g. f"postgresql://{user}:{pass}@{host}"), not a
@@ -1647,7 +1695,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     if "://" in text:
         text = _redact_url_credentials(text, code_file, file_read=file_read)
     if force and "//" in text:
-        text = _NETWORK_PATH_USERINFO_RE.sub(_mask_network_path_userinfo, text)
+        text = _NETWORK_PATH_USERINFO_RE.sub(
+            lambda m: _mask_network_path_userinfo(m, _read_marker), text)
 
     # Keyword/value connection strings (``Host=…;Password=…``, libpq ``host=… password=…``):
     # the forms the URL pass above never sees. Gate: a ``password=``/``pwd=`` key in any casing;
@@ -1688,11 +1737,10 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         # ``://`` block above): a bare credential in userinfo is never a round-trip workflow token (those
         # live in the query string), so masking it can't break a skill. The ``user:pass@`` form is left to
         # pass through per #34029.
-        text = _redact_strict_url_credentials(text)
+        text = _redact_strict_url_credentials(text, _read_marker)
 
     if "&" in text and "=" in text:
-        text = _redact_form_body(
-            text, _mask_token_nonreusable("") if file_read else "***")
+        text = _redact_form_body(text, _read_marker)
 
     if "+" in text and not keep_phone_numbers:  # opt-out: agent.redact_phone_policy
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)

@@ -76,14 +76,21 @@ class TestR3StarAlertWriteFile:
         assert "mask text" not in _warning(res)
 
     def test_prose_stars_now_trip_the_any_line_notice(self, tmp_path: Path):
-        # 2026-12-11 (gov t_53ef344a 12-09 shape): the notice net is no longer header-scoped —
-        # a display mask copied into ANY line (here a single-line blob holding two star runs
-        # and a literal backslash-n) is news. Still a notice only: bytes land verbatim.
+        # 2026-12-11 (gov t_53ef344a 12-09 shape): the notice net is no longer header-scoped.
+        # Round-2 review B-06: keep this case PURE prose — an Authorization line here would
+        # fire the pre-existing header net and prove nothing about the any-line expansion.
         p = tmp_path / "readme.md"
-        res = _write(p, "***bold section***\nAuthorization: Bearer ***")
+        res = _write(p, "***bold section***\ndivider: ***\n")
         assert "error" not in res
         assert "mask text" in _warning(res), f"any-line notice missing: {res!r}"
-        assert "***bold section***" in p.read_text()
+        assert p.read_text() == "***bold section***\ndivider: ***\n"
+
+    def test_header_star_line_also_notices(self, tmp_path: Path):
+        # The header-scoped behaviour is preserved (and reported) alongside the new net.
+        p = tmp_path / "auth.md"
+        res = _write(p, "Authorization: Bearer ***\n")
+        assert "error" not in res
+        assert "mask text" in _warning(res)
 
     def test_clean_prose_stays_quiet(self, tmp_path: Path):
         p = tmp_path / "readme.md"

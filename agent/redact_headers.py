@@ -342,8 +342,8 @@ def cookie_value_is_credential(value: str, *, qualified: bool = False) -> bool:
     a ``name=value`` pair is a cookie payload; ``getCookie()``, ``None``, ``$(cat jar)`` and
     ``chocolate`` are code or prose, while an opaque token is masked. A qualified
     ``SESSION_COOKIE`` is as strong as ``SESSION_TOKEN`` and masks any literal value."""
-    from agent.redact import _should_redact_assignment
-    if value.startswith("«redacted"):
+    from agent.redact import _is_generated_sentinel, _should_redact_assignment
+    if _is_generated_sentinel(value):
         return False
     key = "session_token" if qualified else "cookie"
     return ("=" in value and not value.startswith("$")) or _should_redact_assignment(key, value, check_keyword=False)
@@ -357,7 +357,8 @@ def json_header_value_is_credential(key: str, value: str) -> bool:
     if "cookie" in key.lower():
         return cookie_value_is_credential(value)
     # An earlier pass's marker keeps its vendor label (``«redacted:ghp_…»``), as main's field pass does.
-    return not (value == "***" or value.startswith("«redacted") or _ENV_LOOKUP_VALUE_RE.match(value)
+    from agent.redact import _is_generated_sentinel
+    return not (value == "***" or _is_generated_sentinel(value) or _ENV_LOOKUP_VALUE_RE.match(value)
                 or re.fullmatch(_SHELL_VAR_REF, value))
 
 

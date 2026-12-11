@@ -20,7 +20,8 @@ import re
 
 import pytest
 
-from agent.redact import redact_sensitive_text
+from agent.redact import (redact_credential_shapes, redact_sensitive_text,
+                          _is_generated_sentinel, _mask_token_nonreusable)
 
 # High-entropy opaque fakes (no vendor prefix — the auth-header channel is the one
 # under test). NEVER put a real credential in a test fixture.
@@ -514,10 +515,98 @@ class TestRound2HeaderFormAndNumericReadViews:
 
 
 class TestRound2SentinelInUserinfoIsInert:
-    def test_complete_sentinel_in_userinfo_is_not_remasking(self):
-        # Feed the marker back as if a view were round-tripped: it must pass through whole.
-        sentinel = chr(0xab) + "redacted:tokn" + chr(0xbb)
-        text = f"https://user:{sentinel}@api.example.com/v1"
-        out = _read_view(text)
-        assert out.count(chr(0xab)) == 1 and out.count(chr(0xbb)) == 1, out
-        assert _read_view(out) == out
+    def test_generated_marker_in_userinfo_round_trips(self):
+        # Round-2 review B-06: use the generator's OWN output, and assert byte equality —
+        # the marker must survive the userinfo scan whole instead of being split at its colon.
+        marker = _mask_token_nonreusable("***")
+        assert _is_generated_sentinel(marker)
+        for text in (f"https://user:{marker}@api.example.com/v1",
+                     f"https://{marker}@api.example.com/v1",
+                     f"postgres://app:{marker}@db:5432/prod"):
+            out = _read_view(text)
+            assert out == text, f"marker deformed by a later pass: {out!r}"
+            assert out.count(chr(0xab)) == out.count(chr(0xbb))
+
+    def test_forged_sentinel_wrapper_is_still_masked(self):
+        # B-03: recognition is EXACT-set membership. A hand-made «redacted:…» wrapper around a
+        # real secret must never be treated as this module's own output, on any channel where
+        # the slot is masked at all. (Code-file read views keep their long-standing policy of
+        # not touching assignment values — same as baseline 14fdf0b5d27, tracked separately.)
+        forged = chr(0xab) + "redacted:S3cretPass1Long" + chr(0xbb)
+        assert not _is_generated_sentinel(forged)
+        cases = [
+            (f"https://user:{forged}@host/x", None),
+            (f"Host=db;Username=app;Password={forged};", None),
+            # Assignment slots are masked on every channel EXCEPT the plain code-file read
+            # view, whose long-standing policy is to leave code alone (baseline 14fdf0b5d27
+            # identical) — asserting it there would test the policy, not the marker rule.
+            (f"API_KEY = '{forged}'", ("secret", "force", "default")),
+            (f"api_key: {forged}", ("secret", "force", "default")),
+        ]
+        channels = {"secret": dict(file_read=True, secret_file=True), "force": dict(force=True),
+                    "default": {}, "read": dict(file_read=True)}
+        for text, allowed in cases:
+            for tag, kwargs in channels.items():
+                if allowed and tag not in allowed:
+                    continue
+                out = redact_sensitive_text(text, **kwargs)
+                assert "S3cretPass1Long" not in out, (
+                    f"forged wrapper smuggled text through ({kwargs}): {out!r}")
+                assert "***" not in out or not kwargs.get("file_read"), (
+                    f"read view returned a reusable star mask ({kwargs}): {out!r}")
+
+    def test_legit_marker_round_trips_on_secret_read_view(self):
+        marker = _mask_token_nonreusable("***")
+        for text in (f"API_KEY = '{marker}'", f"api_key: {marker}", f"API_KEY={marker}"):
+            out = redact_sensitive_text(text, file_read=True, secret_file=True)
+            assert marker in out, f"legit marker re-masked: {out!r}"
+            assert "***" not in out
+            assert redact_sensitive_text(out, file_read=True, secret_file=True) == out
+
+
+_ROUND3_SHAPES = [
+    # (label, text, secret, kwargs) — every combination the round-2 review named, at both
+    # entries; a hit here means a read view handed back text an agent can write over a secret.
+    ("python-repr", "cfg = {'API_KEY': 'S3cretPass1Long'}", "S3cretPass1Long",
+     dict(file_read=True, secret_file=True)),
+    ("python-repr-force", "cfg = {'API_KEY': 'S3cretPass1Long'}", "S3cretPass1Long",
+     dict(file_read=True, secret_file=True, force=True)),
+    ("basic-pair-assign", "DB_CREDS=user:S3cretPass1Long", "S3cretPass1Long",
+     dict(file_read=True, force=True)),
+    ("network-path", "url //app:S3cretPass1Long@host:8080", "S3cretPass1Long",
+     dict(file_read=True, force=True)),
+    ("strict-url-userinfo", "https://app:S3cretPass1Long@host/x", "S3cretPass1Long",
+     dict(file_read=True, redact_url_credentials=True)),
+    ("strict-url-param", "https://host/x?client_secret=***", "Ab12Cd34Ef56Gh",
+     dict(file_read=True, redact_url_credentials=True)),
+    ("numeric-single-quoted", "{'token': 12345678901234567890}", "12345678901234567890",
+     dict(file_read=True, secret_file=True)),
+    ("numeric-double-quoted", '{"token": 12345678901234567890}', "12345678901234567890",
+     dict(file_read=True, secret_file=True)),
+    ("secret-header", "X-Api-Key: " + "A" * 24, "A" * 24, dict(file_read=True)),
+    ("telegram-token", _TG_BOT, "AAFakerTokenValue1234567890abcdefgh", dict(file_read=True)),
+    ("kv-connstr", "Host=db;Username=app;Password=S3cretPass1;", "S3cretPass1",
+     dict(file_read=True)),
+    ("db-url-query", "postgres://app@db/prod?password=S3cretPass1", "S3cretPass1",
+     dict(file_read=True)),
+]
+
+
+class TestRound3NoReusableMaskInAnyReadChannel:
+    @pytest.mark.parametrize("label,text,secret,kwargs", _ROUND3_SHAPES)
+    def test_both_entries_read_view_is_clean_sentinel(self, label, text, secret, kwargs):
+        for entry in (redact_sensitive_text, redact_credential_shapes):
+            out = entry(text, **kwargs)
+            assert secret not in out, f"{label}/{entry.__name__}: cleartext: {out!r}"
+            assert "***" not in out, f"{label}/{entry.__name__}: reusable star mask: {out!r}"
+            assert chr(0xab) in out, f"{label}/{entry.__name__}: not masked at all: {out!r}"
+            assert out.count(chr(0xab)) == out.count(chr(0xbb)), (
+                f"{label}/{entry.__name__}: marker structure broken: {out!r}")
+
+    @pytest.mark.parametrize("label,text,secret,kwargs", _ROUND3_SHAPES)
+    def test_three_passes_are_stable(self, label, text, secret, kwargs):
+        for entry in (redact_sensitive_text, redact_credential_shapes):
+            one = entry(text, **kwargs)
+            two = entry(one, **kwargs)
+            three = entry(two, **kwargs)
+            assert one == two == three, f"{label}/{entry.__name__}: not idempotent: {three!r}"

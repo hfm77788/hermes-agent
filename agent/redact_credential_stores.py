@@ -90,7 +90,8 @@ def redact_credential_store_lines(text: str, mask, should_redact) -> str:
     lines are left to the caller (``aws_credential_process_keys``)."""
     def _sub(m):
         value = m.group(2)
-        if value == "***" or value.startswith("«redacted"):
+        from agent.redact import _is_generated_sentinel
+        if value == "***" or _is_generated_sentinel(value):
             return m.group(0)
         return m.group(1) + mask(value)
 
