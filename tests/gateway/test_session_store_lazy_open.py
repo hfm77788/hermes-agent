@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 
 import pytest
 
@@ -26,7 +26,7 @@ def test_lazy_open_restores_routing_without_opening_full_sessiondb(tmp_path, mon
     monkeypatch.setattr(hermes_constants, "get_hermes_home", lambda: home)
 
     key = "agent:main:api_server:dm:user-1"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     entry = SessionEntry(
         session_key=key,
         session_id="sid-live",
@@ -79,7 +79,7 @@ async def test_post_startup_warmup_opens_full_db_off_loop(monkeypatch):
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(session_store_lazy_open=True)
     opener = MagicMock(return_value=object())
-    runner.session_store = SimpleNamespace(_open_session_db_for_active_scope=opener)
+    runner.session_store = SimpleNamespace(_open_persistence_for_active_scope=opener)
     calls = []
 
     async def fake_to_thread(fn, *args, **kwargs):
