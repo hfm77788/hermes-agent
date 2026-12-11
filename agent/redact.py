@@ -617,7 +617,7 @@ _TELEGRAM_RE = re.compile(
 )
 
 
-def _redact_telegram_token(match: re.Match) -> str:
+def _redact_telegram_token(match: re.Match, marker: str = "***") -> str:
     boundary = match.group("boundary")
     # Encoded identifier characters are still identifiers, not separators.
     if len(boundary) > 2 and not match.group("csi"):
@@ -627,7 +627,7 @@ def _redact_telegram_token(match: re.Match) -> str:
         char = chr(value)
         if char in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_" or char.isdecimal():
             return match.group(0)
-    return f"{boundary}{match.group('bot') or ''}{match.group('id')}:***"
+    return f"{boundary}{match.group('bot') or ''}{match.group('id')}:{marker}"
 
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----")
 # A base64-encoded PEM private key: kubeconfig's ``client-key-data`` and the ``*_b64``
@@ -1146,12 +1146,14 @@ def _redact_python_repr_fields(text: str) -> str:
     return _PYTHON_REPR_FIELD_RE.sub(_sub, text)
 
 
-def _redact_numeric_field(m: re.Match) -> str:
-    """Quote-and-mask a bare number whose key passes the shared JSON/repr credential-key policy."""
+def _redact_numeric_field(m: re.Match, marker: str = "***") -> str:
+    """Quote-and-mask a bare number whose key passes the shared JSON/repr credential-key policy.
+
+    ``marker`` keeps the file-read channel off the reusable star text (gov t_53ef344a re-open)."""
     opening, quote, key, esc, sep = m.groups()
     if len(esc) > len(opening) or not _is_numeric_secret_key(key):
         return m.group(0)
-    return f"{opening}{quote}{key}{esc}{quote}{sep}{esc}{quote}***{esc}{quote}"
+    return f"{opening}{quote}{key}{esc}{quote}{sep}{esc}{quote}{marker}{esc}{quote}"
 
 
 def _is_numeric_secret_key(key: str) -> bool:
@@ -1179,12 +1181,12 @@ def _redact_python_diagnostic_repr_fields(text: str) -> str:
     return "".join(lines)
 
 
-def _redact_query_string(query: str) -> str:
-    """Replace values of sensitive ``k=v&k=v`` params with ``***``; others pass through."""
+def _redact_query_string(query: str, marker: str = "***") -> str:
+    """Replace values of sensitive ``k=v&k=v`` params with ``marker``; others pass through."""
     if not query:
         return query
     return "&".join(
-        f"{key}=***" if sep and key.lower() in _SENSITIVE_QUERY_PARAMS else pair
+        f"{key}={marker}" if sep and key.lower() in _SENSITIVE_QUERY_PARAMS else pair
         for pair in query.split("&") for key, sep, _ in (pair.partition("="),)
     )
 
@@ -1246,11 +1248,11 @@ def redact_log_urls(text: str) -> str:
     return _redact_strict_url_credentials(text)
 
 
-def _redact_form_body(text: str) -> str:
+def _redact_form_body(text: str, marker: str = "***") -> str:
     """Redact sensitive values when the ENTIRE text is a clean ``k=v&k=v`` body."""
     if not text or "\n" in text or "&" not in text or not _FORM_BODY_RE.match(text.strip()):
         return text
-    return _redact_query_string(text.strip())
+    return _redact_query_string(text.strip(), marker)
 
 
 def _mask_token_nonreusable(token: str) -> str:
@@ -1389,7 +1391,9 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     if ":" in text and "'" in text:
         text = _redact_python_repr_fields(text)
     if ":" in text:
-        text = _NUMERIC_FIELD_RE.sub(_redact_numeric_field, text)
+        text = _NUMERIC_FIELD_RE.sub(
+            lambda m: _redact_numeric_field(
+                m, _mask_token_nonreusable("") if mask_nonreusable else "***"), text)
 
     # YAML after JSON; unwrap scalars before the shared assignment gate so
     # quoted programmatic env lookups retain the same exemption as bare ones.
@@ -1415,20 +1419,30 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     return text
 
 
-def _redact_userinfo_passwords(text: str) -> str:
+def _redact_userinfo_passwords(text: str, mask=None) -> str:
     """Mask the password half of ``scheme://user:pass@host`` userinfo (#125664).
+
+    ``mask`` maps the password text to its replacement; the file-read channel passes the
+    non-reusable sentinel (a literal-star display view could be written back over the
+    password — gov t_53ef344a). Default keeps the historical ``***`` display text.
 
     #34029's pass-through was about query-string round-trip tokens (magic links, OAuth callbacks,
     pre-signed URLs live in the query, never in userinfo); the userinfo password is a credential —
     the same reasoning #6396 used to mask the bare-token form. Keeps scheme, username and host
     visible. Templates and docs samples (``{pw}``, ``${TOKEN}``, ``password``) stay as written."""
+    marker = mask or (lambda _password: "***")
+
     def _sub(m):
         user, sep, password = m.group(2).partition(":")
+        # A complete sentinel from an earlier pass is already a mask, not a password:
+        # re-masking it would deform the marker (gov t_53ef344a review A-06 defense).
+        if password.startswith("\u00abredacted") and password.endswith("\u00bb"):
+            return m.group(0)
         # f-string / Jinja templates and docs samples (``user:{pw}@``, ``user:${TOKEN}@``,
         # ``user:password@``) in prose and logs as much as in code files.
         if not sep or not password or _is_userinfo_placeholder(password):
             return m.group(0)
-        return f"{m.group(1)}{user}:***@"
+        return f"{m.group(1)}{user}:{marker(password)}@"
     return _URL_USERINFO_PAIR_RE.sub(_sub, text)
 
 
@@ -1441,6 +1455,13 @@ def _redact_credential_store_lines(text: str, *, mask_nonreusable: bool) -> str:
 def _redact_url_credentials(text: str, code_file: bool, *, file_read: bool = False) -> str:
     """DB connection-string passwords, incoming-webhook secrets, bare-token and ``user:pass`` URL
     userinfo (``://`` text only)."""
+    # One rule for every pass below: on the file-read channel the value is replaced by the
+    # non-reusable sentinel, never by the ``***``/head-tail display text — a read view that
+    # shows the display form can be written straight back over the real credential and land
+    # literal stars in the file (gov t_53ef344a, 2026-12-09 form). Display channels keep
+    # their exact old bytes.
+    _marker = _mask_token_nonreusable("") if file_read else "***"
+
     def _redact_db(m):
         # code_file: a pure ``{...}`` password is an f-string template reference
         # (f"postgresql://{user}:{pass}@{host}"), not a literal credential.
@@ -1450,7 +1471,7 @@ def _redact_url_credentials(text: str, code_file: bool, *, file_read: bool = Fal
         # Password-only URLs in docs: ``redis://:<password>@`` / ``redis://:${REDIS_PASSWORD}@``.
         if m.group(1).endswith("://:") and _DSN_PW_PLACEHOLDER_RE.fullmatch(pw):
             return m.group(0)
-        return f"{m.group(1)}***{m.group(3)}"
+        return f"{m.group(1)}{_marker}{m.group(3)}"
     def _redact_webhook(m):
         # file_read: the non-reusable sentinel, so an agent that reads a stored webhook out of a
         # config file cannot write a truncated-looking mask back over it (#35519).
@@ -1462,10 +1483,14 @@ def _redact_url_credentials(text: str, code_file: bool, *, file_read: bool = Fal
         return m.group(0)
 
     text = _DB_CONNSTR_RE.sub(_redact_db, text)
-    text = redact_db_url_query_passwords(text)
+    text = redact_db_url_query_passwords(text, _marker)
     text = _WEBHOOK_URL_RE.sub(_redact_webhook, text)
-    text = _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_mask_token(m.group(2))}{m.group(3)}", text)
-    return _redact_userinfo_passwords(text)
+    # Same R1 rule for bare URL tokens (issue-1208 re-open): the file_read channel never
+    # hands back _mask_token's display form (head6...tail4, or literal *** for short
+    # tokens) — an agent can write that back over the real token; display is unchanged.
+    _bare_mask = _mask_token_nonreusable if file_read else _mask_token
+    text = _URL_BARE_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_bare_mask(m.group(2))}{m.group(3)}", text)
+    return _redact_userinfo_passwords(text, _mask_token_nonreusable if file_read else None)
 
 
 def _mask_network_path_userinfo(m) -> str:
@@ -1608,8 +1633,11 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
             lambda m: redact_auth_header_value(m, _auth_mask, _auth_exempt), text)
 
     if ":" in text:
-        text = redact_header_credentials(text)
-        text = _TELEGRAM_RE.sub(_redact_telegram_token, text)
+        # R1 parity (gov t_53ef344a re-open): header/cookie read views must not hand back a
+        # reusable star mask either; display and log channels keep the historical text.
+        _hdr_marker = _mask_token_nonreusable("") if file_read else "***"
+        text = redact_header_credentials(text, _hdr_marker)
+        text = _TELEGRAM_RE.sub(lambda m: _redact_telegram_token(m, _hdr_marker), text)
 
     # Database connection string passwords. With code_file=True, a password group that is a pure ``{...}``
     # brace expression is an f-string template reference (e.g. f"postgresql://{user}:{pass}@{host}"), not a
@@ -1625,15 +1653,30 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     # the forms the URL pass above never sees. Gate: a ``password=``/``pwd=`` key in any casing;
     # the per-line companion-key check in _redact_kv_connection_strings keeps prose out.
     if _KV_CONNSTR_GATE_RE.search(text):
-        text = _redact_kv_connection_strings(text, code_file)
+        text = _redact_kv_connection_strings(text, code_file,
+                                            _mask_token_nonreusable if file_read else None)
 
     if "eyJ" in text:
-        text = _JWT_RE.sub(lambda m: _mask_token(m.group(0)), text)
+        # R1 parity for the JWT pass (issue-1208 re-open, gov t_53ef344a, 2026-12-09 form):
+        # a read view used the log mask on EVERY channel. Its display form reads like a
+        # usable truncated key (head6...tail4) and collapses short values to a literal
+        # three-star mask, so an agent could write the view straight back over the real
+        # credential — and neither write-side guard caught it (not a header line, and the
+        # bare star shape is not refused). The file_read channel now gets the non-reusable
+        # sentinel like every sibling pass; terminal/chat display keeps the log mask
+        # unchanged.
+        _jwt_mask = _mask_token_nonreusable if file_read else _mask_token
+        text = _JWT_RE.sub(lambda m: _jwt_mask(m.group(0)), text)
 
     # A Webapp sign-in link signs a browser in as the user, so its credential is masked whatever the
-    # web-URL policy below.
+    # web-URL policy below. Same R1 rule (issue-1208 re-open): the file_read channel returns the
+    # non-reusable sentinel instead of the bare star display text, so a read view cannot be
+    # written back over the one-use ticket; chat/terminal output keeps its exact old display.
     if "hermes-session=" in text or "/webapp/launch#" in text:
-        text = _WEBAPP_LINK_CREDENTIAL_RE.sub(lambda m: m.group(1) + "***", text)
+        text = _WEBAPP_LINK_CREDENTIAL_RE.sub(
+            lambda m: m.group(1) + (
+                _mask_token_nonreusable(m.group(0)[len(m.group(1)):]) if file_read else "***"
+            ), text)
 
     if redact_url_credentials:  # opt-in; known credential shapes in URLs are caught above
         # NOTE: Web-URL redaction (query params + userinfo + HTTP access-log request targets) is
@@ -1648,7 +1691,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         text = _redact_strict_url_credentials(text)
 
     if "&" in text and "=" in text:
-        text = _redact_form_body(text)
+        text = _redact_form_body(
+            text, _mask_token_nonreusable("") if file_read else "***")
 
     if "+" in text and not keep_phone_numbers:  # opt-out: agent.redact_phone_policy
         text = _SIGNAL_PHONE_RE.sub(_redact_phone, text)

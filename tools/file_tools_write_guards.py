@@ -693,7 +693,12 @@ def _is_internal_file_tool_content(content: str) -> bool:
 # onto an Authorization-style line destroys real secret material and gets BLOCKED before
 # the write (F06). Bare ``***`` also appears in honest prose and hand-written docs, so it
 # stays a post-write NOTICE, never a block (F07 false-positive face).
-_STAR_MASK_FORMS_RE = re.compile("\\*{3}|\u00abredacted")
+# NOTICE family (rev I, gov t_53ef344a re-open): every redactor output an agent may paste
+# back — the star mask, the «redacted…» sentinel and the [REDACTED…] PEM form. Bare ``***``
+# also appears in honest prose, and the sentinel/bracket forms legitimately appear in docs
+# and test fixtures, so this family is a post-write NOTICE on ANY line; only the
+# Authorization-line shapes in ``_SENTINEL_FORMS_RE`` are BLOCKED.
+_STAR_MASK_FORMS_RE = re.compile("\\*{3}|\u00abredacted|\\[REDACTED")
 _SENTINEL_FORMS_RE = re.compile(
     "\u00abredacted[^\u00bb\\s]*\u00bb|\\[REDACTED(?:\\s+PRIVATE\\s+KEY)?\\]")
 
@@ -888,10 +893,16 @@ def _mask_scan_variants(content: str, previous: str | None):
 
 
 def _newly_landed_mask_lines(content: str, previous: str | None,
-                            forms_re) -> list[int]:
+                            forms_re, *, scope: str = "auth") -> list[int]:
     """Source line numbers whose mask form this write would NEWLY introduce, compared
     in the SAME domain on both sides (rev E, D-F03) and reported in ONE numbering space
     (rev G, F-F02: the source line, mapped back from within-domain record positions).
+
+    ``scope`` selects the net: ``"auth"`` keeps the original header-context scanner
+    (a mask form only counts on an Authorization-style line); ``"anywhere"`` counts a
+    mask form on ANY line — the 2026-12-09 corruption shape copied a display mask into
+    a KV/test line that never mentioned a header, and the header-scoped scanner was
+    blind exactly where the damage landed (gov t_53ef344a).
 
     A set cannot tell "the existing polluted line stayed" (quiet: the file predates this
     gate and round-trips must not lock it) from "one MORE copy landed" (must be caught) —
@@ -903,18 +914,28 @@ def _newly_landed_mask_lines(content: str, previous: str | None,
     position (file lines after expansion differ from it) could collide with — or masquerade
     as — a raw line number in the report; keying by source line fixes both."""
     new: dict[int, str] = {}
+    hit = _masked_auth_hits if scope == "auth" else _masked_lines_anywhere
     for c_model, p_model in _mask_scan_variants(content, previous):
         c_texts = [text for _src, text in c_model]
         p_texts = [text for _src, text in p_model]
         prev_counts = Counter(p_texts[n - 1] for n in
-                              _masked_auth_hits(p_texts, forms_re))
+                              hit(p_texts, forms_re))
         seen: Counter = Counter()
-        for n in _masked_auth_hits(c_texts, forms_re):
+        for n in hit(c_texts, forms_re):
             src, line = c_model[n - 1]
             seen[line] += 1
             if seen[line] > prev_counts.get(line, 0):
                 new.setdefault(src, line)
     return sorted(new)
+
+
+def _masked_lines_anywhere(lines: list[str], forms_re) -> list[int]:
+    """1-based positions of every line carrying a mask form, with NO header-context gate.
+
+    Counterpart of ``_masked_auth_hits`` for the generalised net: a copied read view can
+    land its mask on a config assignment, a test literal or a dict value, none of which
+    mention Authorization — the 2026-12-09 shape that the header-scoped scanner missed."""
+    return [number for number, line in enumerate(lines, 1) if forms_re.search(line)]
 
 
 def _masked_auth_hits(lines: list[str], forms_re) -> list[int]:
@@ -956,6 +977,11 @@ def sentinel_writeback_blocker(resolved_path: str, previous: str | None,
     here (rev C judged raw payload fragments and missed those, F06). A sentinel line whose
     exact text and occurrence count already sit on disk stays quiet (files that predate the
     gate must round-trip), but every ADDITIONAL copy this write introduces is refused.
+    The refusal stays header-scoped on purpose: a sentinel can legitimately appear in
+    prose or a test fixture, so ANY-line refusal would lock ordinary writes; the
+    any-line net for this shape is the star notice below (warn, never block). The
+    2026-12-09 corruption shape (a KV/test line) is therefore caught as a NOTICE at
+    minimum, and refused when the line is an auth header.
 
     The message must not suggest any channel that bypasses read-view redaction to
     recover the secret (F05) — recovery routes are the file's own history or the
@@ -970,7 +996,7 @@ def sentinel_writeback_blocker(resolved_path: str, previous: str | None,
     return (
         f"{resolved_path}: write refused — line{'' if len(hits) == 1 else 's'} {shown}{more} "
         "would put redaction sentinels (the marker the read view emits in place of a real "
-        "credential) onto Authorization header lines. Those markers are display text, not "
+        "credential) into this file. Those markers are display text, not "
         "file content: writing them back replaces real secrets with dead text no read of "
         "this file can recover. The file was NOT modified. To change this file without "
         "destroying its secrets, use a targeted patch (old_string/new_string) that leaves "
@@ -983,15 +1009,18 @@ def sentinel_writeback_blocker(resolved_path: str, previous: str | None,
 def star_contamination_warning(resolved_path: str, previous: str | None,
                                current: str | None = None) -> str | None:
     """One-line notice when THIS write introduced literal mask text (three stars or a
-    redaction sentinel) on an Authorization-style line.
+    redaction sentinel) on ANY line.
 
     Detection net for the BARE-STAR shape: sentinel shapes are refused pre-write by
     ``sentinel_writeback_blocker``, but ``***`` also occurs in honest docs and emphasis,
     so it warns instead of blocking — notice only, never a rewrite (R3). Lines that
     already carried the mask before the write stay quiet (deliberate doc fixtures
-    round-trip silently); the header-name gate means prose emphasis stars elsewhere are
-    fine. Rev C reports up to _MAX_ALERT_LINES matching lines in one note (F07: not just
-    the first), covers the continuation shape, and (F05) points recovery at version
+    round-trip silently). The net used to be header-scoped; the 2026-12-09 shape copied
+    a display mask into a KV/test line that never mentioned Authorization, so the scope
+    is now every line (gov t_53ef344a) — prose stars trip the notice, which is the price
+    of not being blind where the damage lands. Rev C reports up to _MAX_ALERT_LINES
+    matching lines in one note (F07: not just the first), covers the continuation shape,
+    and (F05) points recovery at version
     control / the credential store / the owner — never at a non-redacting read channel."""
     if current is None:
         # A hosted caller passes current=None to OPT OUT (its ``_ops_text`` backend read
@@ -1005,14 +1034,14 @@ def star_contamination_warning(resolved_path: str, previous: str | None,
         current = _plain_text_or_none(resolved_path)
     if current is None:
         return None
-    hits = _newly_landed_mask_lines(current, previous, _STAR_MASK_FORMS_RE)
+    hits = _newly_landed_mask_lines(current, previous, _STAR_MASK_FORMS_RE, scope="anywhere")
     if not hits:
         return None
     shown = ", ".join(str(n) for n in hits[:_MAX_ALERT_LINES])
     more = f" (+{len(hits) - _MAX_ALERT_LINES} more)" if len(hits) > _MAX_ALERT_LINES else ""
     return (
         f"{resolved_path} line{'' if len(hits) == 1 else 's'} {shown}{more} now contain "
-        "literal mask text (three stars or a sentinel) on Authorization-style lines - a "
+        "literal mask text (three stars or a sentinel) - a "
         "redacted read view was probably written back verbatim. The write succeeded and "
         "was NOT modified; the real values cannot be recovered from this file. If the "
         "mask was unintended, restore them from the file's version history, the "

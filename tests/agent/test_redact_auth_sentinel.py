@@ -379,3 +379,145 @@ class TestWriteBackBlockedEndToEnd:
         assert res.get("error") and "write refused" in res["error"], (
             "sentinel copy-back was not blocked: " + repr(res))
         assert LONG_FAKE in p.read_text(), "the refused write still damaged the file"
+
+
+# --- 2026-12-11 re-open (gov t_53ef344a 12-09 form): every credential-bearing pass, not
+# --- just the Authorization header, must hand a read view the non-reusable sentinel.
+
+_I_LEFT_GUILLEMET = chr(0xab)
+JWT_FAKE = ("eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" + "."
+            + "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0" + "."
+            + "Kd93mPqXv2Lz84RtNw6YbH1Sg7Kd93mPqXv2Lz84Rt")
+
+# A display mask is exactly the copyable damage: three stars, or head6...tail4.
+_DISPLAY_MASK_RE = re.compile(r"\*{3}|[A-Za-z0-9]{6}\.\.\.[A-Za-z0-9]{4}")
+
+_READ_VIEW_SHAPES = {
+    "jwt": ('token = "' + JWT_FAKE + '"', JWT_FAKE),
+    "webapp-ticket": ("hermes-session=abcdefghij0123456789XYZ", "abcdefghij0123456789XYZ"),
+    "db-url-password": ("postgres://app:S3cretPass1@db.internal:5432/prod", "S3cretPass1"),
+    "redis-password-only": ("redis://:S3cretPass1@cache.internal:6379/0", "S3cretPass1"),
+    "kv-connstr": ("Host=db.internal;Username=app;Password=S3cretPass1;", "S3cretPass1"),
+    "kv-connstr-quoted": ('Password="S3cret Pass1";Host=x', "S3cret Pass1"),
+    "url-query-password": ("postgres://app@db/prod?password=S3cretPass1", "S3cretPass1"),
+    "bare-url-token": ("https://toknAbc12345XY@api.example.com/v1", "toknAbc12345XY"),
+}
+
+
+class TestEveryPassReadViewIsSentinel:
+    """The read_file view of each credential shape is a non-reusable sentinel — never
+    ``***`` and never head6...tail4, because either is exactly the text an agent copies
+    back over the real value (the corruption that reopened this ledger entry)."""
+
+    @pytest.mark.parametrize("shape", sorted(_READ_VIEW_SHAPES))
+    def test_no_display_mask_and_no_cleartext(self, shape):
+        text, secret = _READ_VIEW_SHAPES[shape]
+        out = _read_view(text)
+        assert secret not in out, f"{shape}: cleartext leaked: {out!r}"
+        assert not _DISPLAY_MASK_RE.search(out), f"{shape}: display mask in a read view: {out!r}"
+        assert _I_LEFT_GUILLEMET + "redacted" in out, f"{shape}: not the sentinel form: {out!r}"
+
+    @pytest.mark.parametrize("shape", sorted(_READ_VIEW_SHAPES))
+    def test_display_channels_keep_their_old_text(self, shape):
+        text, secret = _READ_VIEW_SHAPES[shape]
+        out = _terminal_view(text)
+        assert secret not in out, f"{shape}: cleartext leaked on a display channel: {out!r}"
+        assert _I_LEFT_GUILLEMET + "redacted" not in out, (
+            f"{shape}: display channel changed shape (must stay the old mask text): {out!r}")
+
+
+class TestUnchangedPlaceholdersAndTemplates:
+    """Read views of templates/docs stay exactly as written (no new masking, no refusal)."""
+
+    @pytest.mark.parametrize("text", [
+        "postgres://{user}:{pw}@db/prod",
+        "postgres://db/app?password=${PG_PASSWORD}",
+        "Host=db;Password={0};",
+        "Authorization: Bearer ${GATEWAY_TOKEN}",
+        "Authorization: Bearer",
+    ])
+    def test_template_read_view_is_untouched(self, text):
+        assert _read_view(text) == text
+
+
+# --- Round 2 (GPT review must_fix A-01/A-06, 2026-12-12): the header/cookie, form-body and
+# --- numeric-field passes were still handing the read view a reusable star mask. Display
+# --- channels are pinned to their EXACT pre-fix bytes (the reviewer's advisory A-02).
+
+_SECRET_HEADER = "X-Api-Key: " + "A" * 24
+_COOKIE_HEADER = "Set-Cookie: session=Ab9xQ2mZk7pLd4"
+_CURL_QUOTED_HEADER = '-H "X-Api-Key: Bearer1234567890ab"'
+_FORM_BODY = "user=alice&password=S3cretPass1Long&x=1"
+_NUMERIC_FIELD = '{"token": 12345678901234567890}'
+_TG_BOT = "https://api.telegram.org/bot123456789:AAFakerTokenValue1234567890abcdefgh/send"
+
+# Baseline (14fdf0b5d27) force-channel outputs, captured byte-for-byte before the change.
+_DISPLAY_EXACT = {
+    _SECRET_HEADER: "X-Api-Key: ***",
+    _COOKIE_HEADER: "Set-Cookie: ***",
+    _CURL_QUOTED_HEADER: '-H "X-Api-Key: ***"',
+    _FORM_BODY: "user=alice&password=***&x=1",
+    _NUMERIC_FIELD: '{"token": "***"}',
+    _TG_BOT: "https://api.telegram.org/bot123456789:***/send",
+}
+_SECRETS = {
+    _SECRET_HEADER: "A" * 24,
+    _COOKIE_HEADER: "Ab9xQ2mZk7pLd4",
+    _CURL_QUOTED_HEADER: "Bearer1234567890ab",
+    _FORM_BODY: "S3cretPass1Long",
+    _TG_BOT: "AAFakerTokenValue1234567890abcdefgh",
+}
+
+
+def _read_shapes(text: str) -> str:
+    """The credential-shape channel (tools/file_tools.py, file_read=True)."""
+    from agent.redact import redact_credential_shapes
+    return redact_credential_shapes(text, file_read=True)
+
+
+def _is_sentinel(text: str) -> bool:
+    return chr(0xab) + "redacted" in text
+
+
+class TestRound2HeaderFormAndNumericReadViews:
+    @pytest.mark.parametrize("text", sorted(_SECRETS))
+    def test_read_view_is_sentinel_not_reusable_mask(self, text):
+        for fn in (_read_view, _read_shapes):
+            out = fn(text)
+            assert _SECRETS[text] not in out, f"cleartext survived: {out!r}"
+            assert "***" not in out, f"reusable star mask in a read view: {out!r}"
+            assert _is_sentinel(out), f"read view is not the sentinel form: {out!r}"
+
+    @pytest.mark.parametrize("text", sorted(_SECRETS))
+    def test_read_view_is_idempotent(self, text):
+        # A sentinel must survive repeated passes intact: an earlier star-shaped mask used
+        # to be re-split by the userinfo scan and deform (review A-06).
+        once = _read_view(text)
+        assert _read_view(once) == once == _read_view(_read_view(once))
+        shapes = _read_shapes(text)
+        assert _read_shapes(shapes) == shapes
+
+    @pytest.mark.parametrize("text", sorted(_DISPLAY_EXACT))
+    def test_display_channel_bytes_are_unchanged(self, text):
+        assert _terminal_view(text) == _DISPLAY_EXACT[text]
+
+    def test_numeric_field_secret_read_view_is_sentinel(self):
+        # The numeric pass runs only on the assignment (classified-secret) channel; the
+        # code-file read view leaves bare numbers alone by long-standing policy (verified
+        # identical on baseline 14fdf0b5d27 — gov t_53ef344a logs it as a separate gap).
+        def rv(t):
+            return redact_sensitive_text(t, file_read=True, secret_file=True)
+        once, twice = rv(_NUMERIC_FIELD), rv(rv(_NUMERIC_FIELD))
+        assert "12345678901234567890" not in once, once
+        assert "***" not in once and _is_sentinel(once), once
+        assert once == twice
+
+
+class TestRound2SentinelInUserinfoIsInert:
+    def test_complete_sentinel_in_userinfo_is_not_remasking(self):
+        # Feed the marker back as if a view were round-tripped: it must pass through whole.
+        sentinel = chr(0xab) + "redacted:tokn" + chr(0xbb)
+        text = f"https://user:{sentinel}@api.example.com/v1"
+        out = _read_view(text)
+        assert out.count(chr(0xab)) == 1 and out.count(chr(0xbb)) == 1, out
+        assert _read_view(out) == out

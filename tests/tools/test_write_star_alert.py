@@ -75,15 +75,49 @@ class TestR3StarAlertWriteFile:
         res = _write(p, _STAR_AUTH_LINE + "\n")      # same content again: silent
         assert "mask text" not in _warning(res)
 
-    def test_placeholder_and_prose_stars_do_not_warn(self, tmp_path: Path):
+    def test_prose_stars_now_trip_the_any_line_notice(self, tmp_path: Path):
+        # 2026-12-11 (gov t_53ef344a 12-09 shape): the notice net is no longer header-scoped —
+        # a display mask copied into ANY line (here a single-line blob holding two star runs
+        # and a literal backslash-n) is news. Still a notice only: bytes land verbatim.
         p = tmp_path / "readme.md"
-        res = _write(p, "***bold section***\nAuthorization: Bearer $VAR\n")
+        res = _write(p, "***bold section***\nAuthorization: Bearer ***")
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"any-line notice missing: {res!r}"
+        assert "***bold section***" in p.read_text()
+
+    def test_clean_prose_stays_quiet(self, tmp_path: Path):
+        p = tmp_path / "readme.md"
+        res = _write(p, "plain prose without any mask form\n")
         assert "mask text" not in _warning(res)
 
-    def test_stars_without_authorization_line_do_not_warn(self, tmp_path: Path):
+    def test_mask_text_without_authorization_line_notices_but_lands(self, tmp_path: Path):
+        # 2026-12-11 (12-09 shape): non-header mask text is now NOTICED (it used to be
+        # silent). It is never refused — the sentinel refusal stays header-scoped on
+        # purpose (prose/test fixtures may carry the marker legitimately) — and the
+        # bytes land verbatim so the writer can see exactly what it wrote.
         p = tmp_path / "notes.txt"
-        res = _write(p, "divider: ***\nsigned: «redacted-formatter»\n")
-        assert "mask text" not in _warning(res)
+        res = _write(p, "divider: ***\nsigned: \u00abredacted-formatter\u00bb\n")
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"non-header mask text stayed silent: {res!r}"
+        assert p.read_text() == "divider: ***\nsigned: \u00abredacted-formatter\u00bb\n"
+
+    def test_bracketed_pem_notice_lands(self, tmp_path: Path):
+        # rev I: the [REDACTED PRIVATE KEY] shape is redactor output too — newly landing it
+        # on a non-header line must surface as a notice (still never a block or a rewrite).
+        p = tmp_path / "keynote.md"
+        res = _write(p, "stored key: [REDACTED PRIVATE KEY]\n")
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"bracketed sentinel stayed silent: {res!r}"
+        assert "[REDACTED PRIVATE KEY]" in p.read_text()
+
+    def test_kv_test_literal_writeback_notices(self, tmp_path: Path):
+        # The gov t_53ef344a 12-09 case: a display view collapsed three distinct test
+        # literals into one star mask on a KV line. It must surface on write.
+        p = tmp_path / "test_replay.py"
+        res = _write(p, 'idempotency_key="***"\n')
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"KV star write-back stayed silent: {res!r}"
+        assert p.read_text() == 'idempotency_key="***"\n'
 
 
 class TestR3StarAlertPatch:

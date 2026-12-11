@@ -133,7 +133,15 @@ def _kv_value_end(line: str, i: int, semicolon: bool) -> int:
     return min(j, n)
 
 
-def _redact_kv_connection_line(line: str, code_file: bool) -> str:
+def _redact_kv_connection_line(line: str, code_file: bool, mask=None) -> str:
+    """Mask the Password/Pwd value of one keyword/value connection-string line.
+
+    ``mask`` maps the password text to its replacement marker. Callers on the file-read
+    channel pass the non-reusable sentinel so a read view never hands back literal stars
+    that an agent can write straight over the real password (gov t_53ef344a, 2026-12-09
+    form); the default keeps the historical ``***`` display text byte-identical.
+    """
+    marker = mask or (lambda _value: "***")
     if not _KV_CONNSTR_GATE_RE.search(line) or not _KV_CONNSTR_COMPANION_RE.search(line):
         return line
     semicolon = _KV_SEMICOLON_FIELD_RE.search(line) is not None
@@ -163,11 +171,11 @@ def _redact_kv_connection_line(line: str, code_file: bool) -> str:
                 not _KV_CONNSTR_PW_RE.search(line, vstart, vend)):
             continue
         if value[0] == "{" and semicolon:
-            masked = "{***}"
+            masked = "{" + marker(bare) + "}"
         elif value[0] in "\"'" and len(value) > 1 and value[-1] == value[0]:
-            masked = f"{value[0]}***{value[0]}"
+            masked = value[0] + marker(bare) + value[0]
         else:
-            masked = "***"
+            masked = marker(value)
         out.append(line[pos:vstart])
         out.append(masked)
         pos = vend
@@ -177,8 +185,8 @@ def _redact_kv_connection_line(line: str, code_file: bool) -> str:
     return "".join(out)
 
 
-def _redact_kv_connection_strings(text: str, code_file: bool) -> str:
+def _redact_kv_connection_strings(text: str, code_file: bool, mask=None) -> str:
     """Mask ``Password=``/``Pwd=`` values inside keyword/value connection strings, one
-    companion-key scan per line."""
-    return "".join(_redact_kv_connection_line(line, code_file)
+    companion-key scan per line. ``mask`` selects the replacement (default ``***``)."""
+    return "".join(_redact_kv_connection_line(line, code_file, mask)
                    for line in text.splitlines(keepends=True))

@@ -243,17 +243,20 @@ _COOKIE_HEADER_INLINE_RE = re.compile(
 _MASKED_VALUE_RE = re.compile(r"(?:\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED\])(?:\s|$)")
 
 
-def _redact_inline_secret_header(m: re.Match) -> str:
-    """Mask an inline header token without stealing an empty curl header's URL."""
+def _redact_inline_secret_header(m: re.Match, marker: str = "***") -> str:
+    """Mask an inline header token without stealing an empty curl header's URL.
+
+    ``marker`` is the channel's mask text (gov t_53ef344a re-open): the file-read channel
+    passes the read-view sentinel; display/log callers keep the historical ``***``."""
     before = m.string[max(0, m.start() - 32):m.start()]
     if re.search(r"(?:-H|--header)(?:[ \t]*|=)[\"']?$", before, re.IGNORECASE):
         return m.group(0)
     if is_reference_value(m.group(2)) or _reference_at(m.string, m.start(2)):
         return m.group(0)
-    return m.group(1) + "***"
+    return m.group(1) + marker
 
 
-def _redact_header_line_value(m: re.Match) -> str:
+def _redact_header_line_value(m: re.Match, marker: str = "***") -> str:
     """Mask a header line unless it is the continued argument of curl -H."""
     line_start = m.string.rfind("\n", 0, m.start()) + 1
     if line_start:
@@ -272,46 +275,49 @@ def _redact_header_line_value(m: re.Match) -> str:
     # A Cookie line's ``name=value`` list never fullmatches a reference.
     if is_reference_value(m.group(2)):
         return m.group(0)
-    return m.group(1) + "***"
+    return m.group(1) + marker
 
 
-def _mask_quoted_header_value(m: re.Match) -> str:
+def _mask_quoted_header_value(m: re.Match, marker: str = "***") -> str:
     if is_reference_value(m.group(3)):
         return m.group(0)
-    return m.group(1) + m.group(2) + "***" + m.group(4)
+    return m.group(1) + m.group(2) + marker + m.group(4)
 
 
-def _mask_unquoted_curl_header_value(m: re.Match) -> str:
+def _mask_unquoted_curl_header_value(m: re.Match, marker: str = "***") -> str:
     if is_reference_value(m.group(2)):
         return m.group(0)
-    return m.group(1) + "***"
+    return m.group(1) + marker
 
 
-def redact_header_credentials(text: str) -> str:
+def redact_header_credentials(text: str, marker: str = "***") -> str:
     """Mask secret-header and cookie-header values in raw, curl and inline forms; the JSON
-    forms run with the assignment passes in agent/redact.py."""
+    forms run with the assignment passes in agent/redact.py. ``marker`` is this channel's mask
+    text: ``***`` for display/log views, the read-view sentinel under ``file_read`` so a copied
+    view cannot be written back as a reusable star mask (gov t_53ef344a re-open)."""
     text = _SECRET_HEADER_LINE_RE.sub(
-        _redact_header_line_value,
+        lambda m: _redact_header_line_value(m, marker),
         text,
     )
     for pattern in (
         _SECRET_HEADER_DOUBLE_QUOTED_RE,
         _SECRET_HEADER_SINGLE_QUOTED_RE,
     ):
-        text = pattern.sub(_mask_quoted_header_value, text)
-    text = _SECRET_HEADER_UNQUOTED_CURL_RE.sub(_mask_unquoted_curl_header_value, text)
-    text = _SECRET_HEADER_INLINE_RE.sub(_redact_inline_secret_header, text)
+        text = pattern.sub(lambda m: _mask_quoted_header_value(m, marker), text)
+    text = _SECRET_HEADER_UNQUOTED_CURL_RE.sub(
+        lambda m: _mask_unquoted_curl_header_value(m, marker), text)
+    text = _SECRET_HEADER_INLINE_RE.sub(lambda m: _redact_inline_secret_header(m, marker), text)
 
     # Cookie: / Set-Cookie: header values (session/auth/CSRF tokens), whole payload masked.
     # Not gated on ``code_file``: terminal output from ``curl -i`` is scrubbed with
     # code_file=True, and a raw ``Cookie: name=value`` line is a credential wherever it
     # appears, like the secret headers above. The JSON-fixture exemption lives in the
     # assignment passes. IGNORECASE is the filter, so ``CoOkie:`` cannot slip past.
-    text = _COOKIE_HEADER_LINE_RE.sub(_redact_header_line_value, text)
+    text = _COOKIE_HEADER_LINE_RE.sub(lambda m: _redact_header_line_value(m, marker), text)
     for pattern in (_COOKIE_HEADER_DOUBLE_QUOTED_RE, _COOKIE_HEADER_SINGLE_QUOTED_RE):
-        text = pattern.sub(lambda m: m.group(1) + m.group(2) + "***" + m.group(4), text)
-    text = _COOKIE_HEADER_UNQUOTED_CURL_RE.sub(lambda m: m.group(1) + "***", text)
-    text = _COOKIE_HEADER_INLINE_RE.sub(lambda m: m.group(1) + "***", text)
+        text = pattern.sub(lambda m: m.group(1) + m.group(2) + marker + m.group(4), text)
+    text = _COOKIE_HEADER_UNQUOTED_CURL_RE.sub(lambda m: m.group(1) + marker, text)
+    text = _COOKIE_HEADER_INLINE_RE.sub(lambda m: m.group(1) + marker, text)
     return text
 
 
