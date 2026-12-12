@@ -363,7 +363,7 @@ _LEGACY_MARKER_FORM = (r"(?:\*{3,}|\[REDACTED\]|\[REDACTED(?:[ \t]+PRIVATE[ \t]+
 # PRIVATE KEY]`` at line end or before a quote closer) must stay byte-identical on every
 # channel — the r2 round-trip gate. So: optional blanks, an optional single ``]``, optional
 # blanks, then at least one payload character that is not whitespace or a shell quote.
-_LEGACY_MARKER_PAYLOAD = r"(?=[ \t]*(?:\][ \t]*)?[^\s'\"\]\r\n])"
+_LEGACY_MARKER_PAYLOAD = r"(?=[ \t]*(?:\][ \t]*)?(?:[\"'][ \t]*)?[^\s'\"\]\r\n])"
 # A fold's tail stops at a scheme-URL token: after a curl header the request URL is the
 # command argument, not wrapper payload (round-6 review F-02c: the blind tail swallowed
 # ``https://h/api`` when a secret sat between the marker and the URL).
@@ -392,7 +392,12 @@ _CURL_HEADER_ARG = (r"(?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)"
                     r"|--header(?:(?:[ \t]|\\\r?\n)+|=))")
 _COOKIE_MARKER_CURL_QUOTED_RE = re.compile(
     r"(" + _CURL_HEADER_ARG + r"[\'\"](?:Set-)?Cookie:[ \t]*)"
-    + _LEGACY_MARKER_FORM + r"[^\'\"\r\n]*([\'\"])",
+    + _LEGACY_MARKER_FORM
+    # Round-7 review G-02: the fold's tail stops at every scheme-URL token, exactly like
+    # the inline fold above — ``curl -H "Cookie: *** Secret https://h/api"`` keeps the
+    # request URL for the replayer (F-02c covered the first pass; a re-read of folded
+    # output hits this one, and it swallowed the URL).
+    + r"(?:(?![ \t]*(?:https?|ftp|wss?)://)[^\'\"\r\n])*([\'\"])",
     re.IGNORECASE,
 )
 _COOKIE_MARKER_CURL_UNQUOTED_RE = re.compile(
@@ -455,7 +460,14 @@ _INLINE_LEGACY_MARKER_TAIL_RE = re.compile(
     rf"[ \t]*:[ \t]*[^=\r\n]{{0,30}}?){_LEGACY_MARKER_FORM}"
     # Round-6 review F-02c: the scheme stop guards EVERY token of the tail, not only the
     # first: ``curl -H "Cookie: *** Secret https://h/api"`` folds Secret, keeps the URL.
-    rf"{_LEGACY_MARKER_PAYLOAD}(?![ \t]*(?:https?|ftp|wss?)://)"
+    rf"{_LEGACY_MARKER_PAYLOAD}"
+    # Round-7 review G-01 family: the fold consumed from the marker but its tail class
+    # refused the quote an opening payload quote starts with, so ``[REDACTED]"Secret``
+    # only ever lost the marker. With the payload lookahead proved past one optional
+    # opener, the tail skips that same opener and folds the payload itself; a quote that
+    # closes the line (prose ``]\"  \n``) never reaches here because the lookahead fails.
+    rf"(?:\][ \t]*)?(?:[\"'][ \t]*)?"
+    rf"(?![ \t]*(?:https?|ftp|wss?)://)"
     rf"(?:(?![ \t]*(?:https?|ftp|wss?)://)[^'\"\r\n])*",
     re.IGNORECASE,
 )
@@ -665,7 +677,7 @@ def _auth_shape_is_placeholder(value: str) -> bool:
 # syntactic closers, and then a line end or the end of the text — anything glued is a
 # wrapper payload. Shared with the CLI flag path in agent/redact.py (round-6 F-01/F-05).
 _PEM_MARK_LINE_END_RE = re.compile(
-    r" PRIVATE KEY][ \t]*(?:[\"\'`,)\]}][\t]*)*(?:\r?\n|\r|$)")
+    r" PRIVATE KEY][ \t]*(?:[\"\'`,)\]}][ \t]*)*(?:\r?\n|\r|$)")
 
 
 def _already_masked_auth_value(value: str, following: str, read_channel: bool = False) -> bool:

@@ -18,7 +18,7 @@ from urllib.parse import unquote_plus
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.redact_approval_display import sanitize_command_for_display  # re-exported: callers import it from agent.redact
 from agent.redact_command_segments import _command_segments
-from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings
+from agent.redact_connstr import _CONNSTR_GATE, _CONNSTR_SECRET_KEY_RE, _KV_CONNSTR_GATE_RE, _redact_kv_connection_strings, redact_view_prefixed_pass
 from agent.redact_control_split import mask_control_split_tokens, mask_prefix_matches
 from agent.redact_db_url import _DSN_PW_PLACEHOLDER_RE, _is_userinfo_placeholder, redact_db_url_query_passwords
 from agent.redact_discord import _redact_discord_tokens
@@ -280,6 +280,25 @@ _CLI_SECRET_ARGV_RE = re.compile(
 _CLI_PEM_WRAPPER_RE = re.compile(
     rf"(?P<pre>(?:(?<![\w-])--|(?<![\w\-)}}\]])-){_CLI_SECRET_FLAG_NAMES}(?P<sep>\s*=|\s+))"
     r"\[REDACTED PRIVATE KEY\](?P<tail>[^\s'\"]*)",
+    re.IGNORECASE,
+)
+# Round-7 review G-03: ``docker login -p`` is not in _CLI_SECRET_FLAG_NAMES (a bare ``p``
+# would mis-hit -path/-port flags), so the wrapper fold above never sees the short login
+# flag — the glued/space payload after ``-p[REDACTED PRIVATE KEY]`` was echoed by the read
+# channel. Same fold semantics, scoped to the login gate the _CLI_LOGIN_P_RE already uses.
+_CLI_LOGIN_PEM_WRAPPER_RE = re.compile(
+    r"(?P<pre>\b(?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p[ \t]*)"
+    r"\[REDACTED PRIVATE KEY\](?P<tail>[^\s'\"]*)",
+    re.IGNORECASE,
+)
+# G-03 first-token pass-through: a login/flag value that IS a sentinel ends at the token
+# boundary, so the wrapper residue `` PRIVATE KEY]<payload>`` following it on the same line
+# survived every mask. Read channel folds sentinel + residue tail into the sentinel alone,
+# honoring the scheme-URL stop (the replay request argument) and never crossing a quote or
+# a line end. A residue-free prose ``«sent» PRIVATE KEY]`` at EOL stays byte-identical.
+_CLI_SENTINEL_PEM_TAIL_RE = re.compile(
+    r"(?P<sent>«redacted[^»]*»)[ \t]+PRIVATE[ \t]+KEY\][ \t]*"
+    r"(?P<tail>(?:(?![ \t]*(?:https?|ftp|wss?)://)[^\r\n\'\"])+)",
     re.IGNORECASE,
 )
 _CLI_SECRET_FLAG_GATE = re.compile(r"-{1,2}[A-Za-z]")
@@ -1049,6 +1068,26 @@ def _is_flag_path_reference(flag: str, value: str) -> bool:
     return not any(_OPAQUE_PATH_SEGMENT_RE.fullmatch(seg) for seg in value.split("/"))
 
 
+# Round-7 self-audit (G-05 family, same invariant r6 F-05 established): a web URL query
+# ``?Password=***`` is a legacy mask sitting in a credential-named value — the read view
+# must never hand the stars or a payload glued behind them back. Real (non-marker) query
+# values stay byte-identical: web query params are round-trip tokens by design (see the
+# redact_db_url module docstring), so this pass recognises ONLY marker shapes. Bracket
+# prose that ends at its boundary (``[REDACTED] x`` / ``[REDACTED PRIVATE KEY]&x=1``) is
+# the §2.1 prose exemption and stays untouched.
+_WEB_QUERY_PW_LEGACY_RE = re.compile(
+    r"(?P<pre>[?&](?:[A-Za-z0-9_]*_)?(?:ssl)?(?:password|passwd|pwd)=)"
+    r"(?P<val>\*{3,}[^&#\s'\"<>]*"
+    r"|\[REDACTED(?:[ \t]+PRIVATE[ \t]+KEY)?\][^&#\s'\"<>]+"
+    r"|\[REDACTED(?![ \t]+PRIVATE)(?=[^&#\s'\"<>\]])[^&#\s'\"<>]*)",
+    re.IGNORECASE,
+)
+
+
+def _mask_web_query_value(m: "re.Match[str]", mask) -> str:
+    return m.group("pre") + mask(m.group("val"))
+
+
 def _redact_cli_secrets(text: str, mask=None) -> str:
     """Mask credentials written as command-line flags and connection-string keys."""
     def sub(m: "re.Match[str]") -> str:
@@ -1059,6 +1098,18 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
             lambda m: m.group(0) if not m.group("tail")
             else m.group("pre") + mask("[REDACTED PRIVATE KEY]" + m.group("tail")),
             text)
+        # Round-7 review G-03: the short login flag and the sentinel-then-residue form.
+        text = _CLI_LOGIN_PEM_WRAPPER_RE.sub(
+            lambda m: m.group(0) if not m.group("tail")
+            else m.group("pre") + mask("[REDACTED PRIVATE KEY]" + m.group("tail")),
+            text)
+        text = _CLI_SENTINEL_PEM_TAIL_RE.sub(lambda m: m.group("sent"), text)
+        if "?" in text:
+            text = redact_view_prefixed_pass(
+                text,
+                lambda body: _WEB_QUERY_PW_LEGACY_RE.sub(
+                    lambda m: _mask_web_query_value(m, mask), body)
+                if "?" in body else body)
 
     if "=" in text or " " in text:
         if _CLI_SECRET_FLAG_GATE.search(text):
@@ -1068,7 +1119,20 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
     if "," in text and _CLI_SECRET_FLAG_GATE.search(text):
         text = _CLI_SECRET_ARGV_RE.sub(sub, text)
     if _CONNSTR_GATE.search(text):
-        text = _CONNSTR_SECRET_KEY_RE.sub(sub, text)
+        if mask is None:
+            text = _CONNSTR_SECRET_KEY_RE.sub(sub, text)
+        else:
+            # Round-7 review G-05: the key boundary classes reject a name behind a pipe, so
+            # a read view's ``NNN|`` gutter prefix hid the FIRST key of every line
+            # (``1|AccountKey=…``). Apply the pass per line with the gutter peeled and the
+            # prefix restored byte-for-byte; the patterns never cross a line, so the split
+            # is result-identical on unprefixed lines.
+            text = redact_view_prefixed_pass(text, lambda body: _CONNSTR_SECRET_KEY_RE.sub(sub, body))
+    # A sentinel a mask above just produced can now sit in front of a wrapper residue
+    # (``-p[REDACTED PRIVATE KEY] x`` masks to a sentinel, leaving `` PRIVATE KEY] x``
+    # behind as text). Fold again after the subs — same rule, idempotent on clean output.
+    if mask is not None:
+        text = _CLI_SENTINEL_PEM_TAIL_RE.sub(lambda m: m.group("sent"), text)
     return text
 
 

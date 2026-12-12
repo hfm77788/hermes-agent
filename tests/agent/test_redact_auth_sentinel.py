@@ -1061,3 +1061,145 @@ class TestRound7ReviewCounterexamples:
                      "docker login -u a -p [REDACTED PRIVATE KEY] https://reg"):
             out = redact_sensitive_text(text)
             assert out == text or self._STAR in out, f"display moved: {text!r} -> {out!r}"
+
+
+class TestRound8ReviewCounterexamples:
+    """Round-7 review G-01/G-02/G-03/G-05 (pool verdict Dec13 00:44, [GOV-RESULT] FAIL,
+    r7 cumulative a11583ea..; probe 288 combinations / 40 assertion failures).
+
+    G-01 — after a syntactic closer the r7 loop accepted only TABS, so the complete prose
+           marker plus SPACES to the line end was rewritten by the read channel (baseline
+           and r5 kept it). The bracket family additionally echoed a payload glued behind
+           an opening quote (``<marker>"Secret`` never folded at all).
+    G-02 — the quoted curl cookie pattern re-matched the FOLDED sentinel and its blind
+           tail still swallowed the request URL (F-02c guarded the first fold only).
+    G-03 — docker login's short flag is not in the secret-flag names, so neither the PEM
+           wrapper fold nor any CLI pass consumed ``-p`` + wrapper + payload, and the
+           first-token sentinel trust echoed the `` PRIVATE KEY]<payload>`` residue.
+    G-05 — the read view's ``NNN|`` gutter hid the FIRST connection-string key behind the
+           pipe (boundary classes reject ``|``), and web URL query password values echoed
+           legacy masks on the read channel (real query values stay: round-trip tokens).
+
+    Same discipline as previous rounds: fragment-built markers, opaque fakes, display
+    channel byte-identical, re-read stability on every read entry, URL tokens preserved.
+    """
+
+    _F = "ReviewFake9Qz7Lm2Xv8Nd4Rt6"
+    _NL = chr(10)
+    _STAR = "*" * 3
+    _PEM = "[REDACTED PRIVATE KEY]"
+    _BRACKET = "[REDACTED]"
+    _AUTH = "Authorization: " + "Bearer "
+    _COOKIE = "Cookie: "
+    _Q = chr(34)
+    _SENT = "\u00abred" + "acted-secret\u00bb"
+    _OPEN = chr(0xab)
+    _ALL_READS = (dict(file_read=True), dict(file_read=True, force=True),
+                  dict(file_read=True, secret_file=True),
+                  dict(file_read=True, secret_file=True, force=True))
+
+    _PROSE = [  # complete marker at the line boundary: byte-identical on every channel
+        ("pem-quote-space-eol", _AUTH + _PEM + _Q + "  "),
+        ("pem-quote-space-nl", _AUTH + _PEM + _Q + " \n" + "next line"),
+        ("pem-space-eol", _AUTH + _PEM + "  \n"),
+        ("gutter-quote-space", "1|" + _AUTH + _PEM + _Q + " \n"),
+        ("docker-pem-eol", "docker login -p" + _PEM + _NL),
+        ("sent-prose-eol", "docker login -p" + _SENT + " PRIVATE KEY]"),
+        ("webq-prose-boundary", "https://h/api?Password=" + _PEM + "&x=1"),
+        ("webq-real-value", "https://h/api?Password=RealToken9x&user=u"),
+    ]
+
+    _FOLD = [  # wrapper shapes: read channel folds; URL tokens survive
+        ("pem-quote-glued", _AUTH + _PEM + _Q + _F, False),
+        ("bracket-quote-glued", _AUTH + _BRACKET + _Q + _F, False),
+        ("bracket-space-glued", _AUTH + _BRACKET + " " + _Q + _F, False),
+        ("curl-quoted-fold-url",
+         "curl -H " + _Q + _COOKIE + _STAR + " " + _F + " https://h/api" + _Q, True),
+        ("curl-quoted-reread",
+         "curl -H " + _Q + _COOKIE + _SENT + " " + _F + " https://h/api" + _Q, True),
+        ("docker-pem-glued", "docker login -p" + _PEM + _F, False),
+        ("docker-pem-space", "docker login -p" + _PEM + " " + _F, False),
+        ("docker-sent-residue", "docker login -p" + _SENT + " PRIVATE KEY]" + _F, False),
+        ("docker-sent-residue-url",
+         "docker login -u u -p" + _SENT + " PRIVATE KEY]" + _F + " https://h/api", True),
+        ("cli-flag-residue",
+         "curl --password=***" + _PEM + _F + " https://h/api", True),
+        ("connstr-gutter", "1|Host=db;Password=" + _STAR + ";", False),
+        ("connstr-gutter-tab", "   12|Host=db;Pwd=" + _STAR + ";", False),
+        ("azure-gutter", "1|AccountKey=" + _F + "&SharedAccessSignature=" + _STAR, False),
+        ("webq-star", "https://h/api?Password=" + _STAR, False),
+        ("webq-star-gutter", "1|https://h/api?Password=" + _STAR + _F, False),
+        ("webq-pem-glued", "https://h/api?password=" + _PEM + _F, False),
+        ("webq-siblings", "https://login.host/app?pwd=" + _STAR + "&t=2", False),
+    ]
+
+    @pytest.mark.parametrize("label,text", _PROSE)
+    def test_prose_boundary_survives_every_channel(self, label, text):
+        for kwargs in ({},) + self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                assert out == text, f"{label}/{kwargs}/{entry.__name__}: prose moved: {out!r}"
+
+    @pytest.mark.parametrize("label,text,has_url",
+                             [(l, t, u) for l, t, u in _FOLD])
+    def test_wrapper_folds_read_stable_url_kept(self, label, text, has_url):
+        for kwargs in self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                tag = f"{label}/{list(kwargs.values())}/{entry.__name__}"
+                assert self._F not in out, f"{tag}: payload leaked: {out!r}"
+                assert self._STAR not in out, f"{tag}: literal stars survive: {out!r}"
+                assert self._OPEN in out, f"{tag}: no sentinel: {out!r}"
+                if has_url:
+                    assert "https://h/api" in out, f"{tag}: request URL lost: {out!r}"
+                if label in {"webq-siblings", "connstr-gutter"}:
+                    tail = ";Host=db" if label == "connstr-gutter" else "&t=2"
+                    if label == "connstr-gutter":
+                        assert out.startswith("1|Host=db;Password="), f"{tag}: shape lost"
+                    else:
+                        assert tail in out, f"{tag}: sibling param lost: {out!r}"
+                assert entry(out, **kwargs) == out, f"{tag}: re-read unstable: {out!r}"
+
+    def test_structure_preserved_examples(self):
+        out = redact_sensitive_text("   12|Host=db;Pwd=" + self._STAR + ";",
+                                    file_read=True)
+        assert out.startswith("   12|Host=db;Pwd=" + self._OPEN), f"gutter/shape lost: {out!r}"
+        assert out.endswith(";"), f"terminator lost: {out!r}"
+        out = redact_sensitive_text("curl -H " + self._Q + self._COOKIE + self._STAR
+                                    + " " + self._F + " https://h/api" + self._Q,
+                                    file_read=True)
+        assert out.endswith(" https://h/api" + self._Q), f"tail lost: {out!r}"
+
+    def test_display_channel_bytes_do_not_move(self):
+        for label, text, _ in self._FOLD:
+            out = redact_sensitive_text(text)
+            assert out == text or self._STAR in out, f"display moved: {text!r} -> {out!r}"
+        for label, text in self._PROSE:
+            assert redact_sensitive_text(text) == text, f"display prose moved: {label}"
+
+    def test_real_read_file_view_connstr_gutter(self, tmp_path):
+        # G-05 acceptance through the REAL read tool: gutter preserved byte-for-byte,
+        # the first key behind the pipe converts, disk untouched, view re-reads stable.
+        import json as _json
+        from tools.file_tools import read_file_tool
+        body = ("Host=db;Password=" + self._STAR + self._NL
+                + "AccountKey=" + self._F + "&SharedAccessSignature=" + self._STAR + self._NL
+                + "https://h/api?Password=" + self._STAR + self._NL)
+        secret_path = tmp_path / "connstr-view.txt"
+        secret_path.write_text(body, encoding="utf-8")
+        before = secret_path.read_bytes()
+        views = []
+        for task in ("r8-task-a", "r8-task-b"):
+            rendered = _json.loads(read_file_tool(str(secret_path), task_id=task))["content"]
+            assert self._STAR not in rendered, f"stars survived: {rendered!r}"
+            assert self._F not in rendered, f"secret survived: {rendered!r}"
+            assert rendered.splitlines()[0].startswith("1|Host=db;Password=" + self._OPEN), \
+                f"gutter shape lost: {rendered!r}"
+            assert "4|https://h/api?Password=" + self._OPEN in rendered or \
+                "3|https://h/api?Password=" + self._OPEN in rendered, \
+                f"web query not converted: {rendered!r}"
+            views.append(rendered)
+        assert views[0] == views[1], "read view differs across task ids"
+        assert secret_path.read_bytes() == before, "the read changed the file on disk"
+        assert redact_sensitive_text(views[0], file_read=True) == views[0], \
+            "real read view re-read unstable"

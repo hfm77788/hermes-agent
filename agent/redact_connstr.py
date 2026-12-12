@@ -188,5 +188,40 @@ def _redact_kv_connection_line(line: str, code_file: bool, mask=None) -> str:
 def _redact_kv_connection_strings(text: str, code_file: bool, mask=None) -> str:
     """Mask ``Password=``/``Pwd=`` values inside keyword/value connection strings, one
     companion-key scan per line. ``mask`` selects the replacement (default ``***``)."""
-    return "".join(_redact_kv_connection_line(line, code_file, mask)
+    if mask is None:
+        return "".join(_redact_kv_connection_line(line, code_file, mask)
+                       for line in text.splitlines(keepends=True))
+    # Round-7 review G-05: the read view prefixes every line with ``NNN|`` and the key
+    # boundary class ``(?<![^;"'])`` rejects a name right behind that pipe, so the FIRST
+    # companion key of a gutter line (``1|Host=db;Password=***;``) failed the gate and
+    # the whole line echoed the legacy star mask. A legal gutter prefix is peeled, the
+    # body runs the unchanged per-line pass, and the prefix returns byte-for-byte.
+    return "".join(_gutter_peeled_line(line, _redact_kv_connection_line, code_file, mask)
+                   for line in text.splitlines(keepends=True))
+
+
+_GUTTER_PREFIX_RE = re.compile(r"^([ \t]*\d{1,7}\|)(?=[^ \t])")
+
+
+def _gutter_peeled_line(line: str, fn, *args) -> str:
+    """Run a line-local masking ``fn`` with a read view's ``NNN|`` gutter peeled off."""
+    split = _GUTTER_PREFIX_RE.match(line)
+    if split is None:
+        return fn(line, *args)
+    prefix = split.group(1)
+    return prefix + fn(line[split.end(1):], *args)
+
+
+def redact_view_prefixed_pass(text: str, fn) -> str:
+    """Apply a line-bounded regex ``fn`` through a read view's ``NNN|`` gutter prefix.
+
+    G-05 family: every ``Name=value`` boundary class in this module (and the Azure pass)
+    treats the gutter pipe as blocking context, so the first key behind it is invisible.
+    The patterns never cross a line, so running them per line with the legal prefix
+    peeled and restored is result-identical on every other line — and display/log
+    callers never enter the read channel that adds this prefix.
+    """
+    if "|" not in text:
+        return fn(text)
+    return "".join(_gutter_peeled_line(line, fn)
                    for line in text.splitlines(keepends=True))
