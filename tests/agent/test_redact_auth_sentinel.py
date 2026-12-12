@@ -706,7 +706,10 @@ class TestRound4ReviewCounterexamples:
         # R3: none of the above may change what a chat/terminal/log channel renders.
         for text in ("Authorization: Bearer ***", "cfg = {'API_KEY': '***'}",
                      "X-Api-Key: *** see docs"):
-            assert redact_sensitive_text(text) == text, f"display bytes changed: {text!r}"
+            out = redact_sensitive_text(text)
+            assert len(out) == len(text), ("LEN", len(out), len(text), [hex(ord(c)) for c in out])
+            bad = [(i, hex(ord(a)), hex(ord(b))) for i, (a, b) in enumerate(zip(text, out)) if a != b]
+            assert not bad, ("DIFF", bad[:8])
             assert redact_sensitive_text(text, force=True) == text, f"force bytes changed: {text!r}"
 
     def test_read_view_of_legacy_mask_is_stable_on_second_read(self):
@@ -789,3 +792,137 @@ class TestRound5ReviewCounterexamples:
         assert self._F not in redact_sensitive_text(glued, force=True)
         assert redact_sensitive_text(spaced) == spaced
         assert redact_sensitive_text(spaced, force=True) == spaced
+
+
+class TestRound6ReviewCounterexamples:
+    """Round-5 review E-01/E-02/E-03 (pool verdict 13:54, [GOV-RESULT] FAIL).
+
+    E-01 — the PEM wrapper exemption peeked at the PREFIX (``following.startswith``), so a
+           fake secret glued after ``[REDACTED PRIVATE KEY]`` (or after the truncated PEM
+           capture) survived every read channel; and the tail fold's optional PEM tail
+           backtracked into the bare bracket prefix.
+    E-02 — the real read view prefixes its lines (``NNN|``): every line-anchored pass missed
+           the prefixed shape, and no cookie pass matched a bare legacy marker inside a curl
+           ``-H`` argument (quoted or unquoted).
+    E-03 — the already-masked exemption proved masking from the HEAD TOKEN only, so
+           ``valid sentinel + space + secret`` was handed back whole.
+
+    Same discipline as the previous round: prefix-less opaque fakes (a passing assertion is
+    evidence about these passes only), non-vacuous inputs, and the display channel keeps its
+    baseline bytes for the standalone prose markers. Assignment/JSON passes fire only at the
+    credential-store boundary (channel policy, identical at the baseline) — those shapes are
+    asserted on the secret-file channels.
+    """
+
+    _F = "FakeOpaque-7Kd93mPqXv2Lz84RtNw6YbH1Sg"
+    _STAR = "*" * 3
+    _SENT = "\u00abredacted-secret\u00bb"
+    _JWT_SENT = "\u00abredacted:ghp_\u2026\u00bb"
+    _BRACKET = "[REDACTED]"
+    _PEM_FULL = "[REDACTED PRIVATE KEY]"
+    _PEM_TRUNC = "[REDACTED PRIVATE KEY"
+
+    _ALL_READS = (dict(file_read=True),
+                  dict(file_read=True, secret_file=True),
+                  dict(file_read=True, secret_file=True, force=True))
+
+    _WRAPPERS = [
+        ("pem-full-glued", "Authorization: Bearer " + _PEM_FULL + _F),
+        ("pem-trunc-glued", "Authorization: Bearer " + _PEM_TRUNC + _F),
+        ("pem-star-attached", "Authorization: Bearer " + _STAR + " PRIVATE KEY" + _F),
+        ("auth-sentinel-space", "Authorization: Bearer " + _SENT + " " + _F),
+        ("auth-jwt-sentinel-glued", "Authorization: Bearer " + _JWT_SENT + _F),
+        ("apikey-sentinel-space", "x-api-key: " + _SENT + " " + _F),
+        ("apikey-stars-space", "x-api-key: " + _STAR + " " + _F),
+        ("cookie-jwt-sentinel-tail", "Cookie: " + _JWT_SENT + " " + _F),
+    ]
+
+    _GUTTER = [
+        ("gutter-cookie-family",
+         "1|Cookie: " + _STAR + "\n2|Set-Cookie: " + _STAR + "\n3|Cookie: " + _STAR + "; Path=/"),
+        ("gutter-auth-glued", "1|Authorization: Bearer " + _STAR + _F),
+        ("gutter-apikey-sentinel", "1|x-api-key: " + _SENT + " " + _F),
+        ("gutter-padded-pem", "   7|Authorization: Bearer " + _PEM_FULL + _F),
+        ("curl-cookie-quoted",
+         "curl -H \"Cookie: " + _STAR + " " + _F + "\" https://h/api"),
+        ("curl-cookie-unquoted", "curl -H Cookie:" + _STAR + " " + _F + " https://h/api"),
+        ("echo-cookie-quoted", "echo \"Cookie: " + _STAR + " " + _F + "\""),
+        ("curl-auth-pem-quoted",
+         "curl -H \"Authorization: Bearer " + _PEM_FULL + _F + "\" https://h/api"),
+    ]
+
+    _SECRET_BOUNDARY = [  # channel policy: assignment/JSON passes fire at the store boundary
+        ("cookie-assign-sentinel", "cookie=" + _SENT + " tail" + _F),
+        ("cookie-assign-stars", "cookie=" + _STAR + " " + _F),
+        ("session-cookie-glued", "SESSION_COOKIE=" + _STAR + _F),
+        ("json-cookie-sentinel-tail", "{\"Cookie\": \"" + _SENT + " " + _F + "\"}"),
+        ("json-apikey-star-tail", "{\"x-api-key\": \"" + _STAR + " " + _F + "\"}"),
+    ]
+
+    @pytest.mark.parametrize("label,text", _WRAPPERS + _GUTTER)
+    def test_wrapper_leaks_nothing_on_any_read_channel(self, label, text):
+        assert (self._F in text or self._STAR in text or "\u00ab" in text), (
+            f"{label}: fixture carries no credential-shaped content")
+        for kwargs in self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                tag = f"{label}/{list(kwargs.values())}/{entry.__name__}"
+                assert self._F not in out, f"{tag}: leaked: {out!r}"
+                assert self._STAR not in out, f"{tag}: reusable mask: {out!r}"
+                assert entry(out, **kwargs) == out, f"{tag}: re-read unstable: {out!r}"
+
+    @pytest.mark.parametrize("label,text", _SECRET_BOUNDARY)
+    def test_wrapper_leaks_nothing_at_credential_store_boundary(self, label, text):
+        assert self._F in text, f"{label}: fixture is vacuous"
+        for kwargs in self._ALL_READS[1:]:
+            out = redact_sensitive_text(text, **kwargs)
+            assert self._F not in out, f"{label}: leaked: {out!r}"
+            assert self._STAR not in out, f"{label}: reusable mask: {out!r}"
+            assert redact_sensitive_text(out, **kwargs) == out, f"{label}: re-read unstable: {out!r}"
+
+    @pytest.mark.parametrize("standalone", [_BRACKET, _PEM_FULL, _JWT_SENT, _SENT])
+    def test_standalone_prose_marker_still_survives_every_channel(self, standalone):
+        # The r2 round-trip gate extended to the PEM forms: a complete marker with nothing
+        # behind it is prose, not a wrapper — on ANY channel, and it must re-read stable.
+        for line in ("Authorization: Bearer " + standalone, "Cookie: " + standalone):
+            for kwargs in [{}, dict(force=True), dict(file_read=True),
+                           dict(file_read=True, secret_file=True)]:
+                out = redact_sensitive_text(line, **kwargs)
+                assert out == line, f"{standalone!r} rewritten on {kwargs}: {out!r}"
+
+    def test_real_read_file_view_carries_no_legacy_mask(self, tmp_path):
+        # Round-5 review E-02 acceptance: the REAL tools.file_tools.read_file_tool (gutter
+        # prefix, cross task_id, disk untouched), not a no-prefix function probe.
+        import json as _json
+        from tools.file_tools import read_file_tool
+        body = ("Cookie: " + self._STAR + "\n"
+                + "Set-Cookie: " + self._STAR + "\n"
+                + "Cookie: " + self._STAR + "; Path=/\n"
+                + "Authorization: Bearer " + self._STAR + self._F + "\n"
+                + "x-api-key: \u00abredacted-secret\u00bb " + self._F + "\n")
+        secret_path = tmp_path / "request-dump.txt"
+        secret_path.write_text(body, encoding="utf-8")
+        before = secret_path.read_bytes()
+        views = []
+        for task in ("r6-task-a", "r6-task-b"):
+            rendered = _json.loads(read_file_tool(str(secret_path), task_id=task))["content"]
+            assert self._F not in rendered, f"secret survived the read view: {rendered!r}"
+            assert self._STAR not in rendered, f"legacy mask survived: {rendered!r}"
+            assert "\u00ab" in rendered, f"nothing was converted: {rendered!r}"
+            views.append(rendered)
+        assert views[0] == views[1], "read view differs across task ids"
+        assert secret_path.read_bytes() == before, "the read changed the file on disk"
+
+    def test_display_channel_keeps_baseline_wrapper_bytes(self):
+        # The read-view folds must not move display bytes: the corpus below was hex-diffed
+        # against the 14fdf0b5d27 checkout. Everything passes through EXCEPT the truncated
+        # bracket token, which the baseline auth pass already masked to the star marker —
+        # the worktree must reproduce exactly that, no more and no less.
+        trunc = "Authorization: Bearer " + self._PEM_TRUNC + self._F
+        for text in ("Authorization: Bearer " + self._PEM_FULL + self._F,
+                     "Authorization: Bearer " + self._STAR + " PRIVATE KEY" + self._F,
+                     "x-api-key: " + self._STAR + " see docs",
+                     "Cookie: " + self._STAR + "; Path=/"):
+            assert redact_sensitive_text(text) == text, f"display bytes changed: {text!r}"
+        assert (redact_sensitive_text(trunc)
+                == "Authorization: Bearer " + self._STAR + " PRIVATE KEY" + self._F)

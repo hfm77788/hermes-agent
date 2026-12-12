@@ -278,7 +278,11 @@ def _already_masked_value(value: str, read_channel: bool = False) -> bool:
         return True
     head = _HEAD_TOKEN_RE.match(value)
     if head and _is_inert_mask_token(head.group("head")):
-        return True
+        # Round-5 review E-03: a read view is only inert when the WHOLE value is the marker.
+        # A generated sentinel followed by more text (``marker + secret``) is a wrapper, not
+        # proof of masking, and must convert. Display/log keep the historical head-token
+        # exemption so baseline bytes for ``marker prose`` do not move.
+        return not read_channel or head.end() == len(value)
     return (not read_channel) and bool(_MASKED_VALUE_RE.match(value))
 
 
@@ -289,6 +293,11 @@ def _redact_inline_secret_header(m: re.Match, marker: str = "***") -> str:
     passes the read-view sentinel; display/log callers keep the historical ``***``."""
     before = m.string[max(0, m.start() - 32):m.start()]
     if re.search(r"(?:-H|--header)(?:[ \t]*|=)[\"']?$", before, re.IGNORECASE):
+        # The curl exemption exists so ``-H "Cookie: $TOKEN"`` / an empty header keep their
+        # bytes. A read view still has to convert a legacy marker sitting there: it is
+        # reusable corruption material wherever it is copied to (round-5 review E-02).
+        if marker != "***" and re.fullmatch(r"\*{3,}|\[REDACTED\]", m.group(2)):
+            return m.group(1) + marker
         return m.group(0)
     if is_reference_value(m.group(2)) or _reference_at(m.string, m.start(2)):
         return m.group(0)
@@ -333,11 +342,108 @@ def _mask_unquoted_curl_header_value(m: re.Match, marker: str = "***") -> str:
 # marker inside a secret-header value. The display channel keeps the historical bytes —
 # baseline parity — so this rule runs only when the channel marker is not the display star
 # form. It consumes from the first complete legacy marker to the end of that line.
+# A legacy marker in any shape this codebase has ever emitted in a header value: the bare
+# star run (display channel, prose, half-masked leftovers), the bracket marker, and this
+# module's own generated sentinels. The PEM forms are ORDERED, never one optional group:
+# an optional tail backtracks into the bare ``[REDACTED`` prefix and then reads the words
+# ``PRIVATE KEY]`` as the fold's payload — which rewrote the standalone prose marker
+# (round-2 round-trip gate, round-5 review E-01). The bare branch therefore refuses
+# ``PRIVATE KEY`` explicitly; reaching it only happens when the full/truncated PEM branches
+# were blocked by their own payload lookahead (a complete marker at line end = pass through).
+# The sentinel branch is what makes ``Bearer <sentinel> payload`` (round-5 review E-03 on the
+# Authorization line) collapse as one wrapper — the auth pass only captures the first token,
+# so without the tail pass the payload after a syntactically valid sentinel would still be
+# handed back. A forged ``«redacted:`` + secret + ``…»`` wrapper is folded too (masked,
+# never echoed), same C-01 rule as everywhere else.
+_LEGACY_MARKER_FORM = (r"(?:\*{3,}|\[REDACTED\]|\[REDACTED(?:[ \t]+PRIVATE[ \t]+KEY)\]"
+                       r"|\[REDACTED[ \t]+PRIVATE[ \t]+KEY"
+                       r"|\[REDACTED(?![ \t]+PRIVATE[ \t]+KEY)|«redacted[^»]*»)")
+# A fold fires only on a REAL payload after the marker. The truncated bracket branches leave
+# a closing ``]`` behind, and the standalone prose markers (``[REDACTED]``, ``[REDACTED
+# PRIVATE KEY]`` at line end or before a quote closer) must stay byte-identical on every
+# channel — the r2 round-trip gate. So: optional blanks, an optional single ``]``, optional
+# blanks, then at least one payload character that is not whitespace or a shell quote.
+_LEGACY_MARKER_PAYLOAD = r"(?=[ \t]*(?:\][ \t]*)?[^\s'\"\]\r\n])"
 _LEGACY_MARKER_TAIL_RE = re.compile(
     rf"(^[ \t]*(?:[<>][ \t]+)?(?:proxy-authorization|authorization|{_SECRET_HEADER_NAMES}"
     rf"|(?:Set-)?Cookie)[ \t]*:[ \t]*[^\r\n]*?)"
-    r"(\*{3}|\[REDACTED\])(?=[ \t]+\S)[^\r\n]*",
+    rf"{_LEGACY_MARKER_FORM}{_LEGACY_MARKER_PAYLOAD}[^\r\n]*",
     re.IGNORECASE | re.MULTILINE,
+)
+
+
+# A read view numbers its lines (``   12|Authorization: …``). The line-anchored header passes
+# cannot see a header name behind that prefix, so the prefixed line escaped every rule that
+# the unprefixed line satisfies (round-5 review E-02). The prefix is peeled per line, the
+# existing passes run on the body, and the prefix is put back byte-for-byte.
+# ``curl -H "Cookie: ***"`` / ``-H Cookie:***``: every cookie curl form needs a
+# ``name=value`` pair, so a bare legacy marker inside the argument matched none of them and a
+# read view handed it back (round-5 review E-02). Quoted and unquoted arguments are separate
+# patterns (a conditional on an optional-quote group can never be false — an empty match
+# still counts as participation). Read channel only; the display bytes stay.
+_CURL_HEADER_ARG = (r"(?:^|[ \t])(?:-H(?:(?:[ \t]|\\\r?\n)*|=)"
+                    r"|--header(?:(?:[ \t]|\\\r?\n)+|=))")
+_COOKIE_MARKER_CURL_QUOTED_RE = re.compile(
+    r"(" + _CURL_HEADER_ARG + r"[\'\"](?:Set-)?Cookie:[ \t]*)"
+    + _LEGACY_MARKER_FORM + r"[^\'\"\r\n]*([\'\"])",
+    re.IGNORECASE,
+)
+_COOKIE_MARKER_CURL_UNQUOTED_RE = re.compile(
+    r"(" + _CURL_HEADER_ARG + r"(?:Set-)?Cookie:[ \t]*)"
+    + _LEGACY_MARKER_FORM +
+    # A corrupt unquoted arg may carry the payload after a space (``-H Cookie:*** S``); the
+    # shell word boundary is not a safety boundary here. A scheme-URL token stays: that is
+    # the request argument every real curl line has after the header.
+    r"(?:[^\s\'\"\r\n]|(?![ \t]*(?:https?|ftp|wss?)://)[ \t]+[^\s\'\"\r\n]+)*",
+    re.IGNORECASE,
+)
+_VIEW_LINE_SPLIT_RE = re.compile(r"^([ \t]*\d{1,7}\|)([ \t]*)(?=[^ \t])")
+_VIEW_LINE_BODY_RE = re.compile(
+    rf"^(?:[<>][ \t]+)?(?:proxy-authorization|authorization|{_SECRET_HEADER_NAMES}"
+    rf"|(?:Set-)?Cookie)[ \t]*:",
+    re.IGNORECASE,
+)
+
+
+def _redact_view_prefixed_lines(text: str, marker: str) -> str:
+    """Run the line-anchored header passes through a read view's ``NNN|`` prefix.
+
+    Read channel only (``marker`` is the sentinel): display/log bytes never enter here, so
+    the baseline parity of the display channel is structurally guaranteed.
+    """
+    if "|" not in text:
+        return text
+    lines = text.split("\n")
+    changed = False
+    for index, line in enumerate(lines):
+        split = _VIEW_LINE_SPLIT_RE.match(line)
+        if split is None:
+            continue
+        body = line[split.end(1):]
+        if _VIEW_LINE_BODY_RE.match(body) is None:
+            continue
+        body = _LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, body)
+        body = _SECRET_HEADER_LINE_RE.sub(lambda m: _redact_header_line_value(m, marker), body)
+        body = _COOKIE_HEADER_LINE_RE.sub(lambda m: _redact_header_line_value(m, marker), body)
+        if body != line[split.end(1):]:
+            lines[index] = line[:split.end(1)] + body
+            changed = True
+    return "\n".join(lines) if changed else text
+
+
+# Round-5 review E-01/E-02 family: a marker wrapper sitting MID-LINE (curl -H "…", an echo
+# string, a log record) escapes the line-anchored fold above — the auth pass masks only the
+# truncated ``[REDACTED`` token and leaves ``PRIVATE KEY]payload`` standing after the
+# sentinel. The inline fold keeps the shell quote that closes the argument (its tail never
+# crosses one), skips a scheme-URL token right after the marker, and requires a non-blank
+# payload after the marker, so a clean sentinel re-reads byte-stable. The colon must follow
+# the name before any quote: JSON ``"Authorization": "…"`` shapes stay with the assignment
+# passes behind the credential-store gate.
+_INLINE_LEGACY_MARKER_TAIL_RE = re.compile(
+    rf"(?<![\w-])((?:(?:proxy-)?authorization|(?:Set-)?cookie|{_SECRET_HEADER_NAMES})"
+    rf"[ \t]*:[ \t]*[^=\r\n]{{0,30}}?){_LEGACY_MARKER_FORM}"
+    rf"{_LEGACY_MARKER_PAYLOAD}(?![ \t]*(?:https?|ftp|wss?)://)[^'\"\r\n]*",
+    re.IGNORECASE,
 )
 
 
@@ -350,7 +456,13 @@ def collapse_legacy_marker_tails(text: str, marker: str) -> str:
     channels, where the historical bytes stay unchanged (baseline parity)."""
     if marker == "***":
         return text
-    return _LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, text)
+    text = _LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, text)
+    # Round-5 review E-01/E-02 family: the line-anchored pass above cannot see a header
+    # that sits mid-line — inside a curl ``-H "…`` argument, an echo string, or a log
+    # record. The auth pass captures the truncated ``[REDACTED`` token and masks only it,
+    # leaving ``PRIVATE KEY]payload`` behind as prose. The inline fold stops at shell
+    # quotes so a curl argument keeps its syntax, and never eats a scheme-URL token.
+    return _INLINE_LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, text)
 
 
 def redact_header_credentials(text: str, marker: str = "***") -> str:
@@ -362,6 +474,10 @@ def redact_header_credentials(text: str, marker: str = "***") -> str:
         # Read channel only, FIRST pass: the marker + plaintext tail collapses to one sentinel
         # before the per-shape passes rewrite the marker itself. Display/log bytes untouched.
         text = collapse_legacy_marker_tails(text, marker)
+        text = _COOKIE_MARKER_CURL_QUOTED_RE.sub(
+            lambda m: m.group(1) + marker + m.group(2), text)
+        text = _COOKIE_MARKER_CURL_UNQUOTED_RE.sub(lambda m: m.group(1) + marker, text)
+        text = _redact_view_prefixed_lines(text, marker)
     text = _SECRET_HEADER_LINE_RE.sub(
         lambda m: _redact_header_line_value(m, marker),
         text,
@@ -452,9 +568,24 @@ def _redact_cookie_assignment(m: "re.Match[str]", mask, read_view: bool = False)
     return f"{m.group(1)}{q}{mask(value)}{q}"
 
 
+# Round-5 review E-3 (assignment form): the bare/quoted value classes stop at whitespace, so a
+# line like ``cookie=«sentinel» payload`` passed the whole tail through — an inert value proving
+# the REST of the line masked. Read channel only (the caller gates on read_view); a scheme-URL
+# token after the marker stays (the request argument of a real curl/config line), and the folded
+# form re-reads stable. ``*_cookie=`` shares the shape; ``cookie_policy=`` never matches.
+_COOKIE_ASSIGN_TAIL_RE = re.compile(
+    rf"(?<![\w?&])((?:[A-Za-z0-9]+_)*+cookie\s*=(?!=)\s*)[\"']?"
+    rf"(?:{_LEGACY_MARKER_FORM}){_LEGACY_MARKER_PAYLOAD}"
+    rf"(?![ \t]*(?:https?|ftp|wss?)://)[^\r\n]*",
+    re.IGNORECASE,
+)
+
+
 def redact_cookie_assignments(text: str, mask, read_view: bool = False) -> str:
     """``cookie=`` / ``*_COOKIE=`` assignment values (an ``=`` gated assignment pass in
     agent/redact.py)."""
+    if read_view:
+        text = _COOKIE_ASSIGN_TAIL_RE.sub(lambda m: m.group(1) + mask(""), text)
     return _COOKIE_ASSIGN_RE.sub(lambda m: _redact_cookie_assignment(m, mask, read_view), text)
 
 
@@ -511,7 +642,12 @@ def _already_masked_auth_value(value: str, following: str, read_channel: bool = 
     legacy stars rather than passing them back as reusable text."""
     if _already_masked_value(value, read_channel):
         return True
-    return value == "[REDACTED" and following.startswith(" PRIVATE KEY]")
+    if value != "[REDACTED" or not following.startswith(" PRIVATE KEY]"):
+        return False
+    # Round-5 review E-01: the baseline only peeked at the prefix. On a read view the
+    # captured remainder must BE the boundary — `` PRIVATE KEY]`` followed by payload is a
+    # secret wearing the prose marker, and the payload would survive the substitution.
+    return (not read_channel) or following == " PRIVATE KEY]"
 
 
 def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool,
