@@ -698,7 +698,8 @@ def _is_internal_file_tool_content(content: str) -> bool:
 # also appears in honest prose, and the sentinel/bracket forms legitimately appear in docs
 # and test fixtures, so this family is a post-write NOTICE on ANY line; only the
 # Authorization-line shapes in ``_SENTINEL_FORMS_RE`` are BLOCKED.
-_STAR_MASK_FORMS_RE = re.compile("\\*{3}|\u00abredacted|\\[REDACTED")
+_STAR_MASK_FORMS_RE = re.compile(
+    r"\*{3}|«redacted(?=[-:])|\[REDACTED(?![A-Za-z0-9])")
 _SENTINEL_FORMS_RE = re.compile(
     "\u00abredacted[^\u00bb\\s]*\u00bb|\\[REDACTED(?:\\s+PRIVATE\\s+KEY)?\\]")
 

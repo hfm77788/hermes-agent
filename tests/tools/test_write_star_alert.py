@@ -690,3 +690,23 @@ class TestR3RevHLineBoundaryEquivalence:
             "existing CRLF-continuation sentinel line must stay exempt")
         assert sentinel_writeback_blocker("/any/path", hit, hit + hit) is not None, (
             "one MORE CRLF-continuation copy must be refused")
+
+
+class TestR4NoticeFamilyBoundary:
+    """Round-3 review C-05 advisory: the NOTICE family must match the marker shapes the
+    redactor really emits, not any word that merely starts the same way — plain prose such
+    as ``[REDACTEDNESS]`` must stay quiet, or every document using that word pages someone.
+    """
+
+    @pytest.mark.parametrize("text,expected", [
+        ("x [REDACTED] y", True),
+        ("x [REDACTED PRIVATE KEY] y", True),
+        ("auth\u00abredacted-secret\u00bb", True),
+        ("auth\u00abredacted:ghp_\u2026\u00bb", True),
+        ("a *** b", True),
+        ("x [REDACTEDNESS] y", False),
+        ("x \u00abredactedX\u00bb y", False),
+    ])
+    def test_notice_family_boundary(self, text, expected):
+        from tools.file_tools_write_guards import _STAR_MASK_FORMS_RE
+        assert bool(_STAR_MASK_FORMS_RE.search(text)) is expected, text
