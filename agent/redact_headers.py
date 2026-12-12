@@ -364,10 +364,17 @@ _LEGACY_MARKER_FORM = (r"(?:\*{3,}|\[REDACTED\]|\[REDACTED(?:[ \t]+PRIVATE[ \t]+
 # channel — the r2 round-trip gate. So: optional blanks, an optional single ``]``, optional
 # blanks, then at least one payload character that is not whitespace or a shell quote.
 _LEGACY_MARKER_PAYLOAD = r"(?=[ \t]*(?:\][ \t]*)?[^\s'\"\]\r\n])"
+# A fold's tail stops at a scheme-URL token: after a curl header the request URL is the
+# command argument, not wrapper payload (round-6 review F-02c: the blind tail swallowed
+# ``https://h/api`` when a secret sat between the marker and the URL).
+# The stop test runs BEFORE the blanks of the candidate token: the fold must leave the
+# separating space in place (a glued sentinel+URL re-forms one token and a later pass
+# then swallows the whole request URL).
+_SCHEME_STOP = r"(?:(?![ \t]*(?:https?|ftp|wss?)://)[^\r\n])*"
 _LEGACY_MARKER_TAIL_RE = re.compile(
     rf"(^[ \t]*(?:[<>][ \t]+)?(?:proxy-authorization|authorization|{_SECRET_HEADER_NAMES}"
     rf"|(?:Set-)?Cookie)[ \t]*:[ \t]*[^\r\n]*?)"
-    rf"{_LEGACY_MARKER_FORM}{_LEGACY_MARKER_PAYLOAD}[^\r\n]*",
+    rf"{_LEGACY_MARKER_FORM}{_LEGACY_MARKER_PAYLOAD}{_SCHEME_STOP}",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -399,7 +406,11 @@ _COOKIE_MARKER_CURL_UNQUOTED_RE = re.compile(
 )
 _VIEW_LINE_SPLIT_RE = re.compile(r"^([ \t]*\d{1,7}\|)([ \t]*)(?=[^ \t])")
 _VIEW_LINE_BODY_RE = re.compile(
-    rf"^(?:[<>][ \t]+)?(?:proxy-authorization|authorization|{_SECRET_HEADER_NAMES}"
+    # Round-6 review F-02a: the read view keeps the file line's indentation after the
+    # ``NNN|`` prefix (``1|  Cookie: ***``). Every line pass below tolerates leading
+    # blanks inside its capture group 1, so the classifier must accept them too or
+    # indented cookie/auth rows skip conversion and hand back the literal stars.
+    rf"^[ \t]*(?:[<>][ \t]+)?(?:proxy-authorization|authorization|{_SECRET_HEADER_NAMES}"
     rf"|(?:Set-)?Cookie)[ \t]*:",
     re.IGNORECASE,
 )
@@ -442,8 +453,23 @@ def _redact_view_prefixed_lines(text: str, marker: str) -> str:
 _INLINE_LEGACY_MARKER_TAIL_RE = re.compile(
     rf"(?<![\w-])((?:(?:proxy-)?authorization|(?:Set-)?cookie|{_SECRET_HEADER_NAMES})"
     rf"[ \t]*:[ \t]*[^=\r\n]{{0,30}}?){_LEGACY_MARKER_FORM}"
-    rf"{_LEGACY_MARKER_PAYLOAD}(?![ \t]*(?:https?|ftp|wss?)://)[^'\"\r\n]*",
+    # Round-6 review F-02c: the scheme stop guards EVERY token of the tail, not only the
+    # first: ``curl -H "Cookie: *** Secret https://h/api"`` folds Secret, keeps the URL.
+    rf"{_LEGACY_MARKER_PAYLOAD}(?![ \t]*(?:https?|ftp|wss?)://)"
+    rf"(?:(?![ \t]*(?:https?|ftp|wss?)://)[^'\"\r\n])*",
     re.IGNORECASE,
+)
+
+# Round-6 review F-02b: a standalone legacy star mask with NO payload sitting MID-LINE
+# (``echo "Cookie: ***"``) escaped every fold above (the tail rules require a payload,
+# the line rules require a line start) while the read view must never hand back literal
+# stars (the r4 D-02 invariant). Convert the marker in place and keep the surrounding
+# shell syntax. Bracket forms are NOT in this rule: ``Cookie: [REDACTED]`` prose stays.
+_INLINE_STANDALONE_STARS_RE = re.compile(
+    rf"(?<![\\w-])((?:(?:proxy-)?authorization|(?:Set-)?cookie|{_SECRET_HEADER_NAMES})"
+    rf"[ \t]*:[ \t]*[^=\r\n]{{0,30}}?)\*{{3,}}(?![*\w])"
+    rf"(?=[ \t]*(?:[\"'`),\]}};]|\r?$))",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -462,7 +488,11 @@ def collapse_legacy_marker_tails(text: str, marker: str) -> str:
     # record. The auth pass captures the truncated ``[REDACTED`` token and masks only it,
     # leaving ``PRIVATE KEY]payload`` behind as prose. The inline fold stops at shell
     # quotes so a curl argument keeps its syntax, and never eats a scheme-URL token.
-    return _INLINE_LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, text)
+    text = _INLINE_LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, text)
+    # Round-6 review F-02b: standalone legacy stars mid-line (``echo "Cookie: ***"``)
+    # carry no payload for either fold above, yet a read view may never keep literal
+    # stars (r4 D-02 invariant). Convert in place; bracket-form prose stays untouched.
+    return _INLINE_STANDALONE_STARS_RE.sub(lambda m: m.group(1) + marker, text)
 
 
 def redact_header_credentials(text: str, marker: str = "***") -> str:
@@ -576,7 +606,8 @@ def _redact_cookie_assignment(m: "re.Match[str]", mask, read_view: bool = False)
 _COOKIE_ASSIGN_TAIL_RE = re.compile(
     rf"(?<![\w?&])((?:[A-Za-z0-9]+_)*+cookie\s*=(?!=)\s*)[\"']?"
     rf"(?:{_LEGACY_MARKER_FORM}){_LEGACY_MARKER_PAYLOAD}"
-    rf"(?![ \t]*(?:https?|ftp|wss?)://)[^\r\n]*",
+    # Round-6 review F-02c applies here too: stop at every URL token of the tail.
+    rf"(?![ \t]*(?:https?|ftp|wss?)://){_SCHEME_STOP}",
     re.IGNORECASE,
 )
 
@@ -630,6 +661,13 @@ def _auth_shape_is_placeholder(value: str) -> bool:
                (_REF_DOLLAR_RE, _REF_BRACE_RE, _REF_ANGLE_RE, _REF_PERCENT_RE))
 
 
+# The complete PEM prose marker stays inert when what follows it is only blanks, optional
+# syntactic closers, and then a line end or the end of the text — anything glued is a
+# wrapper payload. Shared with the CLI flag path in agent/redact.py (round-6 F-01/F-05).
+_PEM_MARK_LINE_END_RE = re.compile(
+    r" PRIVATE KEY][ \t]*(?:[\"\'`,)\]}][\t]*)*(?:\r?\n|\r|$)")
+
+
 def _already_masked_auth_value(value: str, following: str, read_channel: bool = False) -> bool:
     """True when the captured value IS a mask an earlier pass emitted (three stars, a
     sentinel, ``[REDACTED]`` — including ``[REDACTED`` cut at its space by the value class
@@ -644,10 +682,14 @@ def _already_masked_auth_value(value: str, following: str, read_channel: bool = 
         return True
     if value != "[REDACTED" or not following.startswith(" PRIVATE KEY]"):
         return False
-    # Round-5 review E-01: the baseline only peeked at the prefix. On a read view the
-    # captured remainder must BE the boundary — `` PRIVATE KEY]`` followed by payload is a
-    # secret wearing the prose marker, and the payload would survive the substitution.
-    return (not read_channel) or following == " PRIVATE KEY]"
+    # Round-5 review E-01 / round-6 review F-01: the baseline peeked at the prefix. On a
+    # read view the captured remainder must END THE MARKER AT THE LINE BOUNDARY —
+    # `` PRIVATE KEY]`` glued to a payload is a secret wearing the prose marker and masks,
+    # while the complete marker followed by a newline, end of text, or a syntactic closer
+    # is prose the round-trip gate keeps. Comparing against the WHOLE document remainder
+    # (r6 first cut) made ``marker\nnext line`` a wrapper and rewrote prose that
+    # baseline and r5 both preserved.
+    return (not read_channel) or _PEM_MARK_LINE_END_RE.match(following) is not None
 
 
 def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool,

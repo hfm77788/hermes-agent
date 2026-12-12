@@ -28,7 +28,7 @@ from agent.redact_credential_stores import (
     redact_credential_store_lines,
 )
 from agent.redact_headers import (
-    _AUTH_GATE_RE, _AUTH_HEADER_RE,
+    _AUTH_GATE_RE, _AUTH_HEADER_RE, _PEM_MARK_LINE_END_RE,
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
     _SECRET_HEADER_JSON_UNTERMINATED_RE, is_reference_value, json_header_value_is_credential,
     redact_auth_header_value, redact_cookie_assignments, redact_header_credentials,
@@ -273,6 +273,15 @@ _CLI_SECRET_ARGV_RE = re.compile(
 )
 
 # Cheap pre-gates: every flag the regexes above can match contains one of these.
+# Round-6 review F-05: ``--password=[REDACTED PRIVATE KEY]Secret`` — the flag value class
+# cuts ``[REDACTED`` at its space and the baseline prefix peek returned it verbatim, so
+# the glued payload survived every CLI read channel. Fold the complete wrapper to one
+# non-reusable sentinel; a marker that ends at a whitespace boundary is prose (§2.1).
+_CLI_PEM_WRAPPER_RE = re.compile(
+    rf"(?P<pre>(?:(?<![\w-])--|(?<![\w\-)}}\]])-){_CLI_SECRET_FLAG_NAMES}(?P<sep>\s*=|\s+))"
+    r"\[REDACTED PRIVATE KEY\](?P<tail>[^\s'\"]*)",
+    re.IGNORECASE,
+)
 _CLI_SECRET_FLAG_GATE = re.compile(r"-{1,2}[A-Za-z]")
 _CLI_LOGIN_GATE = re.compile(r"(?:docker|podman|nerdctl)\s+login\b", re.IGNORECASE)
 
@@ -958,13 +967,29 @@ def _mask_token(token: str) -> str:
 # anything + ``…»`` — a hand-made wrapper claiming to be our marker must still get masked,
 # or the text inside it passes for redacted output on its way to a log, an egress or a file.
 _REDACTION_MARKER_RE = re.compile(r"\*{3}|\[REDACTED(?: PRIVATE KEY\])?")
+# Read-channel legacy star mask of any length (``***``, ``****``) — convert, never echo.
+_STARS_ONLY_RE = re.compile(r"\*{3,}")
 
 
-def _is_redaction_marker(match: "re.Match[str]", value: str) -> bool:
+def _is_redaction_marker(match: "re.Match[str]", value: str,
+                       read_channel: bool = False) -> bool:
+    """Whether a captured flag/connection value IS an earlier mask.
+
+    Round-6 review F-05: the read channel gets the same invariants the header passes
+    already enforce — literal stars are reusable corruption material (convert them),
+    and the truncated ``[REDACTED`` + `` PRIVATE KEY]`` exemption holds only when the
+    marker ends at the line boundary, never for a payload glued after the bracket.
+    Display/log callers keep the historical prefix peek and the star pass-through.
+    """
     if value == "[REDACTED":
-        return match.string.startswith(" PRIVATE KEY]", match.end("value"))
+        if not match.string.startswith(" PRIVATE KEY]", match.end("value")):
+            return False
+        return (not read_channel) or (
+            _PEM_MARK_LINE_END_RE.match(match.string[match.end("value"):]) is not None)
     if _is_generated_sentinel(value):
         return True
+    if read_channel and _STARS_ONLY_RE.fullmatch(value):
+        return False
     return _REDACTION_MARKER_RE.fullmatch(value) is not None
 
 
@@ -975,7 +1000,7 @@ def _mask_flag_value(match: "re.Match[str]", mask=None) -> str:
     so a file read never hands back a head/tail value shaped like a usable key (#35519)."""
     value = match.group("value")
     stripped = value.strip("'\"")
-    if not stripped or _is_redaction_marker(match, stripped.strip()):
+    if not stripped or _is_redaction_marker(match, stripped.strip(), mask is not None):
         return match.group(0)
     # ``--password=$DB_PASS`` / ``--token=${TOKEN}`` name a variable; the reference is
     # not the credential and masking it would make the command unreplayable.
@@ -1028,6 +1053,12 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
     """Mask credentials written as command-line flags and connection-string keys."""
     def sub(m: "re.Match[str]") -> str:
         return _mask_flag_value(m, mask)
+
+    if mask is not None:  # read channel only — display bytes never enter here
+        text = _CLI_PEM_WRAPPER_RE.sub(
+            lambda m: m.group(0) if not m.group("tail")
+            else m.group("pre") + mask("[REDACTED PRIVATE KEY]" + m.group("tail")),
+            text)
 
     if "=" in text or " " in text:
         if _CLI_SECRET_FLAG_GATE.search(text):

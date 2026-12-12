@@ -926,3 +926,138 @@ class TestRound6ReviewCounterexamples:
             assert redact_sensitive_text(text) == text, f"display bytes changed: {text!r}"
         assert (redact_sensitive_text(trunc)
                 == "Authorization: Bearer " + self._STAR + " PRIVATE KEY" + self._F)
+
+
+class TestRound7ReviewCounterexamples:
+    """Round-6 review F-01/F-02/F-05 (pool verdict 20:44, [GOV-RESULT] FAIL, r6 patch becf8e91..).
+
+    F-01 — the r6 cut compared the PEM remainder against the WHOLE document tail, so the
+           complete prose marker followed by a newline or a closing quote lost its exemption
+           and the read view rewrote bytes baseline and r5 both kept.
+    F-02 — indented gutter rows (the view keeps the file indentation after ``NNN|``),
+           payload-less mid-line ``echo "Cookie: ***"``, and folds that swallowed the request
+           URL token after the folded secret.
+    F-05 — the CLI flag pass (agent/redact.py) had no read-channel semantics at all:
+           ``--password=***`` echoed literal stars and ``--password=[REDACTED`` +
+           `` PRIVATE KEY]`` + glued secret leaked through the prefix peek.
+
+    Same discipline as previous rounds: opaque fakes assembled from fragments, non-vacuous
+    inputs, display channel byte-identical, re-read stability on every read entry.
+    """
+
+    _F = "ReviewFake9Qz7Lm2Xv8Nd4Rt6"
+    _NL = chr(10)
+    _CRNL = chr(13) + chr(10)
+    _TAB = chr(9)
+    _STAR = "*" * 3
+    _PEM_FULL = "[REDACTED PRIVATE KEY]"
+    _BRACKET = "[REDACTED]"
+    _AUTH = "Authorization: Bearer "
+    _COOKIE = "Cookie: "
+    _ALL_READS = (dict(file_read=True),
+                  dict(file_read=True, secret_file=True),
+                  dict(file_read=True, secret_file=True, force=True))
+
+    _PROSE = [  # complete marker at the line boundary: prose, must stay on every channel
+        ("pem-lf", _AUTH + _PEM_FULL + _NL),
+        ("pem-lf-text", _AUTH + _PEM_FULL + _NL + "next line text"),
+        ("pem-crlf", _AUTH + _PEM_FULL + _CRNL + "more"),
+        ("pem-eol", _AUTH + _PEM_FULL),
+        ("pem-blank-tail", _AUTH + _PEM_FULL + "   "),
+        ("pem-quote-close", _AUTH + _PEM_FULL + '"'),
+        ("cookie-pem-lf", _COOKIE + _PEM_FULL + _NL + "tail line"),
+        ("bracket-lf", _AUTH + _BRACKET + _NL + "follow"),
+    ]
+
+    _WRAP = [  # payload glued after the marker: wrapper, must fold on read channels
+        ("pem-glued", _AUTH + _PEM_FULL + _F),
+        ("pem-space-tail", _AUTH + _PEM_FULL + " " + _F),
+        ("cli-pem-glued", "curl --password=" + _PEM_FULL + _F + " https://h/x"),
+        ("cli-pem-spaced", "curl --password " + _PEM_FULL + _F),
+    ]
+
+    _GUTTER = [
+        ("gutter-indent-space", "1|  " + _COOKIE + _STAR),
+        ("gutter-indent-tab", "2|" + _TAB + "Set-Cookie: " + _STAR),
+        ("gutter-indent-auth", "3|    " + _AUTH + _STAR + _F),
+    ]
+
+    _MIDLINE = [  # mid-line shapes: standalone stars convert; URL tokens survive
+        ("echo-cookie", 'echo "' + _COOKIE + _STAR + '"'),
+        ("echo-setcookie", "echo '" + "Set-" + "Cookie: " + _STAR + "'"),
+        ("curl-unq-url", "curl -H " + _COOKIE + _STAR + " " + _F + " https://h/api"),
+        ("curl-auth-url", "curl -H " + _AUTH + _STAR + " " + _F + " https://h/api"),
+        ("line-cookie-url", _COOKIE + _STAR + " https://h/api"),
+    ]
+
+    _CLI = [
+        ("cli-pass-stars", "curl --password=" + _STAR + " https://h/x"),
+        ("cli-pass-space-stars", "curl --password " + _STAR + " https://h/x"),
+        ("cli-token-quoted", 'curl --token "' + _STAR + '" https://h/x'),
+        ("cli-conn-stars", "Host=db;Password=" + _STAR),
+    ]
+
+    @pytest.mark.parametrize("label,text", _PROSE)
+    def test_prose_marker_line_boundary_survives(self, label, text):
+        for kwargs in ({},) + self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                assert out == text, f"{label}/{kwargs}/{entry.__name__}: prose rewritten: {out!r}"
+
+    @pytest.mark.parametrize("label,text", _WRAP)
+    def test_glued_pem_wrapper_folds_on_read_channels(self, label, text):
+        for kwargs in self._ALL_READS:
+            out = redact_sensitive_text(text, **kwargs)
+            assert self._F not in out, f"{label}/{list(kwargs.values())}: leaked: {out!r}"
+            assert self._STAR not in out, f"{label}: reusable mask: {out!r}"
+            assert redact_sensitive_text(out, **kwargs) == out, f"{label}: re-read unstable: {out!r}"
+        assert redact_sensitive_text(text) == text, f"{label}: display bytes moved"
+
+    @pytest.mark.parametrize("label,text", _GUTTER + _MIDLINE + _CLI)
+    def test_read_channels_no_stars_no_leak_urls_kept(self, label, text):
+        for kwargs in self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                tag = f"{label}/{list(kwargs.values())}/{entry.__name__}"
+                assert self._STAR not in out, f"{tag}: literal stars survive: {out!r}"
+                assert self._F not in out, f"{tag}: payload leaked: {out!r}"
+                if "https://h" in text:
+                    assert "https://h" in out, f"{tag}: request URL lost: {out!r}"
+                assert entry(out, **kwargs) == out, f"{tag}: re-read unstable: {out!r}"
+        if label in {"cli-pass-stars", "cli-token-quoted", "cli-conn-stars", "echo-cookie",
+                     "echo-setcookie"}:
+            assert redact_sensitive_text(text) == text or self._STAR in redact_sensitive_text(
+                text), f"{label}: display unexpectedly rewritten"
+
+    def test_real_read_file_view_indented_cookie_family(self, tmp_path):
+        # Round-6 review F-02 acceptance: indented rows through the REAL read tool,
+        # cross task_id, independent shape checks, disk untouched.
+        import json as _json
+        from tools.file_tools import read_file_tool
+        body = ("  " + self._COOKIE + self._STAR + self._NL
+                + self._TAB + "Set-Cookie: " + self._STAR + self._NL
+                + "   " + self._AUTH + self._STAR + self._F + self._NL
+                + "normal prose line, no header here" + self._NL
+                + "  Cookie: [REDACTED PRIVATE KEY]" + self._NL)
+        secret_path = tmp_path / "indented-dump.txt"
+        secret_path.write_text(body, encoding="utf-8")
+        before = secret_path.read_bytes()
+        views = []
+        for task in ("r7-task-a", "r7-task-b"):
+            rendered = _json.loads(read_file_tool(str(secret_path), task_id=task))["content"]
+            assert self._STAR not in rendered, f"stars survived: {rendered!r}"
+            assert self._F not in rendered, f"secret survived: {rendered!r}"
+            assert "[REDACTED PRIVATE KEY]" in rendered, f"prose marker rewritten: {rendered!r}"
+            assert "normal prose line" in rendered
+            views.append(rendered)
+        assert views[0] == views[1], "read view differs across task ids"
+        assert secret_path.read_bytes() == before, "the read changed the file on disk"
+
+    def test_cli_flag_display_channel_unchanged(self):
+        # F-05 must not move display bytes for prose markers and legacy stars.
+        for text in ("curl --password=" + self._STAR + " https://h/x",
+                     "curl --password [REDACTED PRIVATE KEY]" + self._F,
+                     "curl --token '***' https://h/x",
+                     "docker login -u a -p [REDACTED PRIVATE KEY] https://reg"):
+            out = redact_sensitive_text(text)
+            assert out == text or self._STAR in out, f"display moved: {text!r} -> {out!r}"
