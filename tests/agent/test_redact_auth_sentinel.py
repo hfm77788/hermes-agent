@@ -1203,3 +1203,95 @@ class TestRound8ReviewCounterexamples:
         assert secret_path.read_bytes() == before, "the read changed the file on disk"
         assert redact_sensitive_text(views[0], file_read=True) == views[0], \
             "real read view re-read unstable"
+
+
+class TestRound9ReviewCounterexamples:
+    """Round-8 review H-01/H-03/H-04 (pool verdict Dec13 02:51, [GOV-RESULT] FAIL,
+    cumulative 5997c83d..). H-02/H-05 passed unchanged.
+
+    H-01 — the r8 payload lookahead exempted only quote/bracket, so the complete marker
+           followed by ``)`` or a backtick then blanks + line end folded (r7 kept it).
+    H-03 — login ``-p«sent»`` followed by an ordinary word leaked it; only the
+           ``PRIVATE KEY]`` residue folded.
+    H-04 — reading a file that ALREADY has ``1|``-numbered text stacks the tool's own
+           gutter (``1|1|Host=…``) and one peel left the inner pipe blinding the first key.
+    """
+
+    _F = "ReviewProbe9Qz7Lm2Xv8Nd4Rt6"
+    _STAR = "*" * 3
+    _PEM = "[REDACTED PRIVATE KEY]"
+    _AUTH = "Authorization: " + "Bearer "
+    _SENT = "\u00abred" + "acted-secret\u00bb"
+    _ALL_READS = (dict(file_read=True), dict(file_read=True, force=True),
+                  dict(file_read=True, secret_file=True),
+                  dict(file_read=True, secret_file=True, force=True))
+
+    _PROSE = [
+        ("paren-space-nl", _AUTH + _PEM + ") \nnext line"),
+        ("paren-space-eol", _AUTH + _PEM + ")  "),
+        ("backtick-space-crlf", _AUTH + _PEM + "`" + chr(13) + chr(10) + "next"),
+        ("multi-closers", _AUTH + _PEM + ')"  \nnext line'),
+        ("gutter-paren", "1|" + _AUTH + _PEM + ") \nnext line"),
+    ]
+
+    _FOLD = [
+        ("login-sent-word-url",
+         "docker login -p" + _SENT + " " + _F + " https://h/api", True),
+        ("login-sent-word", "podman login -p" + _SENT + " " + _F, False),
+        ("login-glued-pem-word", "nerdctl login -p" + _PEM + _F, False),
+        ("dbl-gutter-connstr", "1|1|Host=db;Password=" + _STAR + ";", False),
+        ("dbl-gutter-cookie", "1|2|Cookie: " + _STAR, False),
+        ("dbl-gutter-accountkey",
+         "1|1|AccountKey=" + _F + "&SharedAccessSignature=" + _STAR, False),
+    ]
+
+    @pytest.mark.parametrize("label,text", _PROSE)
+    def test_closer_run_to_line_end_stays_prose(self, label, text):
+        for kwargs in ({},) + self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                assert out == text, f"{label}/{kwargs}/{entry.__name__}: prose moved: {out!r}"
+
+    @pytest.mark.parametrize("label,text,has_url", _FOLD)
+    def test_r9_folds_no_leak_prefix_kept(self, label, text, has_url):
+        for kwargs in self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                tag = f"{label}/{list(kwargs.values())}/{entry.__name__}"
+                assert self._F not in out, f"{tag}: leaked: {out!r}"
+                assert self._STAR not in out, f"{tag}: literal stars: {out!r}"
+                if has_url:
+                    assert " https://h/api" in out, f"{tag}: URL/space lost: {out!r}"
+                if label.startswith("dbl-gutter"):
+                    assert out.startswith("1|1|" if "cookie" not in label else "1|2|"), \
+                        f"{tag}: stacked prefixes lost: {out!r}"
+                assert entry(out, **kwargs) == out, f"{tag}: unstable: {out!r}"
+
+    def test_r9_real_tool_reads_numbered_file(self, tmp_path):
+        import json as _json
+        from tools.file_tools import read_file_tool
+        body = ("1|Host=db;Password=" + self._STAR + ";" + chr(10)
+                + "  2|AccountKey=" + self._F + "&SharedAccessSignature=" + self._STAR + chr(10)
+                + "3|Cookie: " + self._STAR + chr(10)
+                + "docker login -p" + self._SENT + " " + self._F + " https://h/api" + chr(10))
+        secret_path = tmp_path / "numbered-dump.txt"
+        secret_path.write_text(body, encoding="utf-8")
+        before = secret_path.read_bytes()
+        rendered = _json.loads(read_file_tool(str(secret_path), task_id="r9-task-a"))["content"]
+        assert self._F not in rendered, f"secret survived: {rendered!r}"
+        assert self._STAR not in rendered, f"stars survived: {rendered!r}"
+        assert "1|1|Host=db;Password=\u00ab" in rendered, f"prefix shape lost: {rendered!r}"
+        assert "2|  2|AccountKey=" in rendered or "2|  2|AccountKey=" in \
+            rendered.replace("\u00ab" + "redacted-secret\u00bb", "\u00ab" + "redacted-secret\u00bb"), \
+            f"indented prefix lost: {rendered!r}"
+        assert "4|docker login -p\u00ab" in rendered or " https://h/api" in rendered
+        assert " https://h/api" in rendered, f"login URL lost: {rendered!r}"
+        assert secret_path.read_bytes() == before, "disk changed"
+        assert redact_sensitive_text(rendered, file_read=True) == rendered, "re-read unstable"
+
+    def test_r9_display_bytes_do_not_move(self):
+        for label, text in self._PROSE:
+            assert redact_sensitive_text(text) == text, f"display prose moved: {label}"
+        for label, text, _ in self._FOLD:
+            out = redact_sensitive_text(text)
+            assert out == text or self._STAR in out, f"display moved: {text!r} -> {out!r}"

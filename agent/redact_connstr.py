@@ -200,16 +200,27 @@ def _redact_kv_connection_strings(text: str, code_file: bool, mask=None) -> str:
                    for line in text.splitlines(keepends=True))
 
 
-_GUTTER_PREFIX_RE = re.compile(r"^([ \t]*\d{1,7}\|)(?=[^ \t])")
+_GUTTER_PREFIX_RE = re.compile(r"[ \t]*\d{1,7}\|(?=.)")
 
 
 def _gutter_peeled_line(line: str, fn, *args) -> str:
-    """Run a line-local masking ``fn`` with a read view's ``NNN|`` gutter peeled off."""
-    split = _GUTTER_PREFIX_RE.match(line)
-    if split is None:
+    """Run a line-local masking ``fn`` with read view ``NNN|`` gutter(s) peeled off.
+
+    Round-8 review H-04: real files already carry a numbered text (``1|Host=db;…``), and
+    the read tool adds its OWN line number on top — one peel left the inner pipe blocking
+    the first key again. Consecutive legal prefixes are peeled (bounded by four), EVERY
+    prefix byte returns in place, and an illegal prefix is never peeled. The pattern is
+    unanchored: ``match(line, pos)`` pins each attempt at ``pos`` itself.
+    """
+    pos = 0
+    for _ in range(4):
+        split = _GUTTER_PREFIX_RE.match(line, pos)
+        if split is None:
+            break
+        pos = split.end()
+    if pos == 0:
         return fn(line, *args)
-    prefix = split.group(1)
-    return prefix + fn(line[split.end(1):], *args)
+    return line[:pos] + fn(line[pos:], *args)
 
 
 def redact_view_prefixed_pass(text: str, fn) -> str:

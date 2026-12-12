@@ -363,7 +363,14 @@ _LEGACY_MARKER_FORM = (r"(?:\*{3,}|\[REDACTED\]|\[REDACTED(?:[ \t]+PRIVATE[ \t]+
 # PRIVATE KEY]`` at line end or before a quote closer) must stay byte-identical on every
 # channel — the r2 round-trip gate. So: optional blanks, an optional single ``]``, optional
 # blanks, then at least one payload character that is not whitespace or a shell quote.
-_LEGACY_MARKER_PAYLOAD = r"(?=[ \t]*(?:\][ \t]*)?(?:[\"'][ \t]*)?[^\s'\"\]\r\n])"
+# Round-8 review H-01: the fold must share the PEM prose test BEFORE treating a closer as
+# payload — ``[REDACTED PRIVATE KEY]) \n`` / backtick+CRLF are the complete marker closing
+# the line through legal closers (the ``_PEM_MARK_LINE_END_RE`` set), and the r8 payload
+# class (which only exempted quote/bracket) folded them. A closer run that reaches the line
+# end is prose and never fires a fold; a glued payload after a closer still folds.
+_LEGACY_MARKER_PAYLOAD = (r"(?=[ \t]*(?:\][ \t]*)?"
+                          r"(?!(?:[\"\'`,)\]}][ \t]*)*(?:\r?\n|\r|$))"
+                          r"(?:[\"'][ \t]*)?[^\s'\"\]\r\n])")
 # A fold's tail stops at a scheme-URL token: after a curl header the request URL is the
 # command argument, not wrapper payload (round-6 review F-02c: the blind tail swallowed
 # ``https://h/api`` when a secret sat between the marker and the URL).
@@ -409,7 +416,7 @@ _COOKIE_MARKER_CURL_UNQUOTED_RE = re.compile(
     r"(?:[^\s\'\"\r\n]|(?![ \t]*(?:https?|ftp|wss?)://)[ \t]+[^\s\'\"\r\n]+)*",
     re.IGNORECASE,
 )
-_VIEW_LINE_SPLIT_RE = re.compile(r"^([ \t]*\d{1,7}\|)([ \t]*)(?=[^ \t])")
+_VIEW_LINE_SPLIT_RE = re.compile(r"[ \t]*\d{1,7}\|(?=.)")
 _VIEW_LINE_BODY_RE = re.compile(
     # Round-6 review F-02a: the read view keeps the file line's indentation after the
     # ``NNN|`` prefix (``1|  Cookie: ***``). Every line pass below tolerates leading
@@ -432,17 +439,25 @@ def _redact_view_prefixed_lines(text: str, marker: str) -> str:
     lines = text.split("\n")
     changed = False
     for index, line in enumerate(lines):
-        split = _VIEW_LINE_SPLIT_RE.match(line)
-        if split is None:
+        # Round-8 review H-04 (same family): a file that ALREADY carries line numbers gets
+        # the read tool's own prefix stacked on top; peel consecutive legal gutters
+        # (bounded), restore every prefix byte in place.
+        pos = 0
+        for _ in range(4):
+            split = _VIEW_LINE_SPLIT_RE.match(line, pos)
+            if split is None:
+                break
+            pos = split.end()
+        if pos == 0:
             continue
-        body = line[split.end(1):]
+        body = line[pos:]
         if _VIEW_LINE_BODY_RE.match(body) is None:
             continue
         body = _LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, body)
         body = _SECRET_HEADER_LINE_RE.sub(lambda m: _redact_header_line_value(m, marker), body)
         body = _COOKIE_HEADER_LINE_RE.sub(lambda m: _redact_header_line_value(m, marker), body)
-        if body != line[split.end(1):]:
-            lines[index] = line[:split.end(1)] + body
+        if body != line[pos:]:
+            lines[index] = line[:pos] + body
             changed = True
     return "\n".join(lines) if changed else text
 

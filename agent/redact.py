@@ -301,6 +301,18 @@ _CLI_SENTINEL_PEM_TAIL_RE = re.compile(
     r"(?P<tail>(?:(?![ \t]*(?:https?|ftp|wss?)://)[^\r\n\'\"])+)",
     re.IGNORECASE,
 )
+# Round-8 review H-03: in the login -p context a sentinel ENDS the password argument, so the
+# first-token trust let any ordinary plaintext word after it pass — not just the
+# `` PRIVATE KEY]`` residue the fold above knows. Same family rule: read channel folds the
+# WHOLE residue region after the sentinel in ONE application (idempotent — no cascade on
+# re-read), stopping byte-for-byte at a scheme URL (and its separating blank), a following
+# flag, a quote, or the line end; a ``PRIVATE``-prose or flag lead never fires.
+_CLI_LOGIN_SENT_PAYLOAD_RE = re.compile(
+    r"(?P<pre>\b(?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p[ \t]*«redacted[^»]*»)"
+    r"(?P<gap>[ \t]+)(?!PRIVATE\b|-)"
+    r"(?P<tail>(?:(?![ \t]*(?:https?|ftp|wss?)://)(?![ \t]+-)[^\r\n\'\"])+)",
+    re.IGNORECASE,
+)
 _CLI_SECRET_FLAG_GATE = re.compile(r"-{1,2}[A-Za-z]")
 _CLI_LOGIN_GATE = re.compile(r"(?:docker|podman|nerdctl)\s+login\b", re.IGNORECASE)
 
@@ -1104,6 +1116,7 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
             else m.group("pre") + mask("[REDACTED PRIVATE KEY]" + m.group("tail")),
             text)
         text = _CLI_SENTINEL_PEM_TAIL_RE.sub(lambda m: m.group("sent"), text)
+        text = _CLI_LOGIN_SENT_PAYLOAD_RE.sub(lambda m: m.group("pre"), text)
         if "?" in text:
             text = redact_view_prefixed_pass(
                 text,
@@ -1133,6 +1146,7 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
     # behind as text). Fold again after the subs — same rule, idempotent on clean output.
     if mask is not None:
         text = _CLI_SENTINEL_PEM_TAIL_RE.sub(lambda m: m.group("sent"), text)
+        text = _CLI_LOGIN_SENT_PAYLOAD_RE.sub(lambda m: m.group("pre"), text)
     return text
 
 
