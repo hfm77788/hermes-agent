@@ -240,7 +240,37 @@ _COOKIE_HEADER_INLINE_RE = re.compile(
 )
 
 
-_MASKED_VALUE_RE = re.compile(r"(?:\*{3}|«redacted(?::[^»\s]*|-secret)»|\[REDACTED\])(?:\s|$)")
+# Round-3 review C-03: "this value is already a mask" must never be a character-class or
+# prefix test. A header value is treated as inert only when its HEAD token is (a) a complete
+# sentinel this module's generator can emit, (b) the legacy three-star mask, or (c) the
+# literal ``[REDACTED]`` prose marker. ``«redacted:`` + secret + ``…»`` is a secret.
+_MASKED_VALUE_RE = re.compile(r"(?:\*{3}(?:\s|$)|\[REDACTED\](?:\s|$))")
+_HEAD_TOKEN_RE = re.compile(r"^(?P<head>\S+)(?:\s|$)")
+
+
+def _is_inert_mask_token(token: str) -> bool:
+    """Exact membership in the sentinel set the generator itself can produce."""
+    from agent.redact import _is_generated_sentinel
+    return bool(token) and _is_generated_sentinel(token)
+
+
+def _already_masked_value(value: str, read_channel: bool = False) -> bool:
+    """True when a captured header value begins with text that is already a mask.
+
+    The baseline shape is kept for display/log callers (``_MASKED_VALUE_RE``). A read view
+    additionally accepts a complete generated sentinel — and refuses the stars, which are
+    reusable corruption material that the caller must convert instead (gov t_53ef344a).
+    """
+    if not value:
+        return False
+    if value == "[REDACTED]" or value.startswith("[REDACTED"):
+        # The prose marker is not credential-derived and no channel rewrites it; the write
+        # guard (C-05) is the layer that alerts on it.
+        return True
+    head = _HEAD_TOKEN_RE.match(value)
+    if head and _is_inert_mask_token(head.group("head")):
+        return True
+    return (not read_channel) and bool(_MASKED_VALUE_RE.match(value))
 
 
 def _redact_inline_secret_header(m: re.Match, marker: str = "***") -> str:
@@ -270,7 +300,7 @@ def _redact_header_line_value(m: re.Match, marker: str = "***") -> str:
             return m.group(0)
     # An earlier pass already masked the value: what follows the marker is prose, and
     # re-masking it would make the redactor non-idempotent (``x-api-key: *** see docs``).
-    if _MASKED_VALUE_RE.match(m.group(2)):
+    if _already_masked_value(m.group(2), marker != "***"):
         return m.group(0)
     # A Cookie line's ``name=value`` list never fullmatches a reference.
     if is_reference_value(m.group(2)):
@@ -420,18 +450,23 @@ def _auth_shape_is_placeholder(value: str) -> bool:
                (_REF_DOLLAR_RE, _REF_BRACE_RE, _REF_ANGLE_RE, _REF_PERCENT_RE))
 
 
-def _already_masked_auth_value(value: str, following: str) -> bool:
+def _already_masked_auth_value(value: str, following: str, read_channel: bool = False) -> bool:
     """True when the captured value IS a mask an earlier pass emitted (three stars, a
     sentinel, ``[REDACTED]`` — including ``[REDACTED`` cut at its space by the value class
     with the remainder in ``following``). The redactor must be idempotent on its own
     output: re-masking a sentinel down to literal mask text is what turned a second read
-    into new corruption material (gov t_53ef344a B4)."""
-    if _MASKED_VALUE_RE.match(f"{value}\n"):
+    into new corruption material (gov t_53ef344a B4).
+
+    Round-3 review C-01/C-03: recognition goes through ``_already_masked_value``, so a
+    forged ``«redacted:`` + secret + ``…»`` wrapper is masked, and a read view converts the
+    legacy stars rather than passing them back as reusable text."""
+    if _already_masked_value(value, read_channel):
         return True
     return value == "[REDACTED" and following.startswith(" PRIVATE KEY]")
 
 
-def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool) -> str:
+def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool,
+                             read_channel: bool = False) -> str:
     """Render one Authorization header match from agent/redact.py.
 
     ``mask`` is the channel's mask function: the file_read channel passes the non-reusable
@@ -448,7 +483,7 @@ def redact_auth_header_value(m: "re.Match[str]", mask, exempt_placeholders: bool
     value = m.group(3)
     if not value:
         return m.group(0)
-    if _already_masked_auth_value(value, m.string[m.end(3):]):
+    if _already_masked_auth_value(value, m.string[m.end(3):], read_channel):
         return m.group(0)
     if exempt_placeholders and (
             _auth_shape_is_placeholder(value) or value.lower() in _AUTH_SCHEME_WORDS):

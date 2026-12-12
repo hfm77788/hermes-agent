@@ -87,7 +87,8 @@ def _quoted_value_is_secret(key: str, value: str) -> bool:
 
 def redact_spaced_cfg_assignments(text: str, mask) -> str:
     """Mask config secrets written ``key = value``; the adjacent ``key=value`` form is not matched."""
-    from agent.redact import _should_redact_assignment
+    from agent.redact import _mask_token_nonreusable, _should_redact_assignment
+    read_view = mask is _mask_token_nonreusable
 
     def _sub(m: "re.Match[str]", dotted: bool) -> str:
         if not _key_names_secret(m.group("name"), dotted):
@@ -96,7 +97,8 @@ def redact_spaced_cfg_assignments(text: str, mask) -> str:
         value = m.group("qv") if quoted else m.group("uv")
         if not (_quoted_value_is_secret(key, value) if quoted else not _is_code_expression(key, value)):
             return m.group(0)
-        if not _should_redact_assignment(key, value, check_keyword=True):
+        if not _should_redact_assignment(key, value, check_keyword=True,
+                                            read_view=read_view):
             return m.group(0)
         start, end = (m.span("qv") if quoted else m.span("uv"))
         return m.group(0)[:start - m.start()] + mask(value) + m.group(0)[end - m.start():]

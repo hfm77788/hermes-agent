@@ -462,7 +462,8 @@ def _looks_like_opaque_credential(value: str) -> bool:
 _CONFIG_LITERAL_VALUES = frozenset({"true", "false", "yes", "no", "on", "off", "null", "none"})
 
 
-def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> bool:
+def _should_redact_assignment(key: str, value: str, *, check_keyword: bool,
+                                read_view: bool = False) -> bool:
     """Shared gate for the ENV / JSON / YAML assignment passes: skip programmatic env
     lookups used as values, optionally require a word-bounded keyword in the key,
     then redact when the key is unambiguously credential-bearing or the value looks opaque."""
@@ -478,7 +479,12 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
     # again only erases what the sentinel deliberately kept — the vendor label (``Digest ***`` →
     # ``***``, ``«redacted:ghp_…»`` → ``«redacted-secret»``). Round-2 review B-03: membership is
     # exact, so ``«redacted:`` + smuggled text + ``…»`` is still masked like any other value.
-    if value == "***" or _is_generated_sentinel(value):
+    if value == "***" and not read_view:
+        # Round-3 review C-01: only a DISPLAY/log caller may treat an existing ``***`` as an
+        # already-masked value. A read view must not echo reusable corruption material back, so
+        # it falls through to the normal shape/key decision and re-renders the sentinel.
+        return False
+    if _is_generated_sentinel(value):
         return False
     # ``redact_secrets: true`` is configuration state, not a credential: masking a boolean/null
     # literal under a secret-named key corrupts the config view the agent copies back (#142574).
@@ -1149,7 +1155,18 @@ def _redact_python_repr_fields(text: str, marker: str = "***", read_channel: boo
         # sentinel exemption is EXACT set membership (a forged wrapper is masked), and the
         # uncolonised ``«redacted-secret»`` form is honoured on the read channel only, so
         # display bytes stay at the baseline shape.
-        if "***" in value or (_is_generated_sentinel(value) and (read_channel or ":" in value)):
+        # Round-3 review C-01: on a READ view the exemption is only sound for text that is
+        # provably inert — a COMPLETE generated sentinel. A value that merely contains stars
+        # is not proof the credential is gone (``'S3cretPass***tail'`` leaked), and an exact
+        # legacy ``***`` is reusable corruption material, so it is converted, not preserved.
+        # Display/log callers keep the historical bytes, including the scheme-word case
+        # (``'Authorization': 'Digest ***'`` must not be erased to ``'***'``).
+        if read_channel:
+            if _is_generated_sentinel(value):
+                return match.group(0)
+            if value == "***":
+                return f"'{key}'{match.group('sep')}{prefix}{quote}{_mask_token_nonreusable(value)}{quote}"
+        elif "***" in value or (_is_generated_sentinel(value) and ":" in value):
             return match.group(0)
         # Do not retain head/tail characters here: escaped repr atoms can cross
         # a slicing boundary and leave an unescaped quote behind. A full mask is
@@ -1332,11 +1349,12 @@ def _redact_unterminated_json_string_value(m: re.Match, *, mask=_mask_token) -> 
     return m.group(1) + masked
 
 
-def _assignment_sub(render, *, check_keyword: bool):
+def _assignment_sub(render, *, check_keyword: bool, read_view: bool = False):
     """re.sub callback: keep the match unless the key/value pair (groups[0], groups[-1]) needs redaction."""
     def _sub(m):
         groups = m.groups()
-        if not _should_redact_assignment(groups[0], groups[-1], check_keyword=check_keyword):
+        if not _should_redact_assignment(groups[0], groups[-1], check_keyword=check_keyword,
+                                            read_view=read_view):
             return m.group(0)
         return render(groups)
     return _sub
@@ -1345,13 +1363,14 @@ def _assignment_sub(render, *, check_keyword: bool):
 _JSON_VALUE_SUFFIX_RE = re.compile(r"[_.\-]?(?:value|Value|VALUE)$")
 
 
-def _json_affixed_key_secret(key: str, value: str) -> bool:
+def _json_affixed_key_secret(key: str, value: str, read_view: bool = False) -> bool:
     """Whether ``"key": "value"`` holds a credential under an affixed secret-word key (#147240)."""
     if _JSON_KEY_NAMES_FULL_RE.fullmatch(key):  # the closed-list pass already decided this field
         return False
     if not (_has_word_bounded_keyword(key, _YAML_CFG_WORD_RE) or _has_password_keyword(key)):
         return False
-    if _DSN_PW_PLACEHOLDER_RE.fullmatch(value) or not _should_redact_assignment(key, value, check_keyword=True):
+    if _DSN_PW_PLACEHOLDER_RE.fullmatch(value) or not _should_redact_assignment(
+            key, value, check_keyword=True, read_view=read_view):
         return False
     # A key that does not END in the credential word is metadata about one: ``passwordChanged``,
     # ``password_expires_at``, ``tokenUrl``, ``secret_id``, ``secret_arn``, ``PASSWORD_STORE_DIR``
@@ -1362,13 +1381,13 @@ def _json_affixed_key_secret(key: str, value: str) -> bool:
 
 
 def _redact_json_affixed_key(m: "re.Match[str]", mask) -> str:
-    if not _json_affixed_key_secret(m.group(2), m.group(3)):
+    if not _json_affixed_key_secret(m.group(2), m.group(3), mask is _mask_token_nonreusable):
         return m.group(0)
     return f'{m.group(1)}: "{mask(m.group(3))}"'
 
 
 def _redact_json_affixed_key_escaped(m: "re.Match[str]", mask) -> str:
-    if not _json_affixed_key_secret(m.group(3), m.group(4)):
+    if not _json_affixed_key_secret(m.group(3), m.group(4), mask is _mask_token_nonreusable):
         return m.group(0)
     return f'{m.group(1)}: {m.group(2)}"{mask(m.group(4))}{m.group(2)}"'
 
@@ -1387,7 +1406,8 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
         text = redact_cookie_assignments(text, mask)
         if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
             text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
-        _redact_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{mask(g[2])}{g[1]}", check_keyword=True)
+        _redact_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{mask(g[2])}{g[1]}", check_keyword=True,
+                                      read_view=mask is _mask_token_nonreusable)
         text = _ENV_ASSIGN_RE.sub(_redact_env, text)
         if "://" not in text:  # lowercase names would match URL params
             # Skip URLs — the query string may contain ``token=``/``key=`` params that are intentionally
@@ -1414,12 +1434,14 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             text = pattern.sub(lambda m: _redact_json_string_value(m, mask=mask), text)
         for pattern in (_SECRET_HEADER_JSON_UNTERMINATED_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE):
             text = pattern.sub(lambda m: _redact_unterminated_json_string_value(m, mask=mask), text)
-        redact_json = _assignment_sub(lambda g: f'{g[0]}: "{mask(g[1])}"', check_keyword=False)
+        redact_json = _assignment_sub(lambda g: f'{g[0]}: "{mask(g[1])}"', check_keyword=False,
+                                      read_view=mask is _mask_token_nonreusable)
         text = _JSON_FIELD_RE.sub(
             lambda m: m.group(0) if m.group(1)[1:-1].lower() == "apikey" else redact_json(m), text)
         if '\\"' in text:
             text = _JSON_FIELD_ESCAPED_RE.sub(
-                _assignment_sub(lambda g: f'{g[0]}: {g[1]}"{mask(g[2])}{g[1]}"', check_keyword=False), text)
+                _assignment_sub(lambda g: f'{g[0]}: {g[1]}"{mask(g[2])}{g[1]}"', check_keyword=False,
+                                read_view=mask is _mask_token_nonreusable), text)
         text = _JSON_ANY_KEY_FIELD_RE.sub(lambda m: _redact_json_affixed_key(m, mask), text)
         if '\\"' in text:
             text = _JSON_ANY_KEY_FIELD_ESCAPED_RE.sub(lambda m: _redact_json_affixed_key_escaped(m, mask), text)
@@ -1451,7 +1473,8 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             if (quote and not inner) or named and (_DSN_PW_PLACEHOLDER_RE.fullmatch(rest)
                                                    or rest[:2] == "{{" and rest[-2:] == "}}"):  # Helm/Jinja
                 return m.group(0)
-            if not _should_redact_assignment(key, inner, check_keyword=True):
+            if not _should_redact_assignment(key, inner, check_keyword=True,
+                                             read_view=mask is _mask_token_nonreusable):
                 return m.group(0)
             return f"{key}{sep}{quote}{mask(inner)}{quote}"
         text = _YAML_ASSIGN_RE.sub(_redact_yaml, text)
@@ -1481,11 +1504,12 @@ def _redact_userinfo_passwords(text: str, mask=None, *, preserve_sentinels: bool
         if preserve_sentinels and _is_generated_sentinel(userinfo):
             return m.group(0)
         user, sep, password = userinfo.partition(":")
-        if preserve_sentinels and (_is_generated_sentinel(user) or _is_generated_sentinel(password)):
-            return m.group(0)
-        # f-string / Jinja templates and docs samples (``user:{pw}@``, ``user:${TOKEN}@``,
-        # ``user:password@``) in prose and logs as much as in code files.
+        # Round-3 review C-03: the inert-mask exemption is PER SLOT. A sentinel username is
+        # not proof the password riding behind it was masked — the whole-match exemption here
+        # was a new regression against the baseline, which masked that pair.
         if not sep or not password or _is_userinfo_placeholder(password):
+            return m.group(0)
+        if preserve_sentinels and _is_generated_sentinel(password):
             return m.group(0)
         return f"{m.group(1)}{user}:{marker(password)}@"
     return _URL_USERINFO_PAIR_RE.sub(_sub, text)
@@ -1494,7 +1518,9 @@ def _redact_userinfo_passwords(text: str, mask=None, *, preserve_sentinels: bool
 def _redact_credential_store_lines(text: str, *, mask_nonreusable: bool) -> str:
     """``secret_file``-only credential-store pass (agent/redact_credential_stores.py)."""
     mask = _mask_token_nonreusable if mask_nonreusable else _mask_token
-    return redact_credential_store_lines(text, mask, lambda k, v: _should_redact_assignment(k, v, check_keyword=True))
+    return redact_credential_store_lines(
+        text, mask,
+        lambda k, v: _should_redact_assignment(k, v, check_keyword=True, read_view=mask_nonreusable))
 
 
 def _redact_url_credentials(text: str, code_file: bool, *, file_read: bool = False) -> str:
@@ -1679,7 +1705,7 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
         # exemption must never widen it, whatever combination a caller passes in.
         _auth_exempt = bool(code_file) and not force
         text = _AUTH_HEADER_RE.sub(
-            lambda m: redact_auth_header_value(m, _auth_mask, _auth_exempt), text)
+            lambda m: redact_auth_header_value(m, _auth_mask, _auth_exempt, bool(file_read)), text)
 
     if ":" in text:
         # R1 parity (gov t_53ef344a re-open): header/cookie read views must not hand back a

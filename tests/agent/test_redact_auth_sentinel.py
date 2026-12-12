@@ -165,16 +165,32 @@ class TestR2MarkerRoundTrip:
     loop replacing the old one)."""
 
     @pytest.mark.parametrize("masked", [
-        "***",
         "\u00abredacted-secret\u00bb",
-        "\u00abredacted:ghp_x\u00bb",
+        "\u00abredacted:ghp_\u2026\u00bb",   # the shape the generator really emits (label + ellipsis)
         "[REDACTED]",
         "[REDACTED PRIVATE KEY]",   # the space-cut form reaching the value group
-    ], ids=["star3", "sentinel-secret", "sentinel-labeled", "bracket", "bracket-key"])
+    ], ids=["sentinel-secret", "sentinel-labeled", "bracket", "bracket-key"])
     def test_already_masked_value_survives_every_channel(self, masked):
         text = _auth_line(masked)
         assert _read_view(text) == text, "read view rewrote an already-masked value"
         assert _terminal_view(text) == text, "force channel rewrote an already-masked value"
+
+    def test_legacy_star_mask_is_converted_on_read_view(self):
+        # Round-3 review C-01: ``***`` is the corruption material gov t_53ef344a is about. A
+        # read view must not echo it back; it re-renders the non-reusable sentinel. Display
+        # and force channels keep the historical bytes (R3).
+        text = _auth_line("***")
+        out = _read_view(text)
+        assert "***" not in out, f"read view echoed the legacy mask: {out!r}"
+        assert chr(0xab) in out and out.count(chr(0xab)) == out.count(chr(0xbb)), out
+        assert _terminal_view(text) == text, "display channel changed legacy mask bytes"
+
+    def test_sentinel_shape_without_ellipsis_is_masked(self):
+        # C-03: only the EXACT generated shape is inert. ``«redacted:ghp_x»`` (no ellipsis) is
+        # a hand-made wrapper and is treated as a value, not as a mask.
+        forged = "\u00abredacted:ghp_" + "S3cretPass1" + "\u00bb"
+        out = _read_view(_auth_line(forged))
+        assert "S3cretPass1" not in out, f"forged wrapper carried cleartext: {out!r}"
 
     def test_double_read_is_stable(self):
         once = _read_view(_auth_line(GH_FAKE))
@@ -565,36 +581,54 @@ class TestRound2SentinelInUserinfoIsInert:
 
 
 _ROUND3_SHAPES = [
-    # (label, text, secret, kwargs) — every combination the round-2 review named, at both
-    # entries; a hit here means a read view handed back text an agent can write over a secret.
+    # (label, text, secret, kwargs) — every combination the round-2/round-3 reviews named, at
+    # both entries. ``secret`` is ALWAYS text the input really contains, so "secret not in out"
+    # is a real assertion (round-3 review C-04). For shapes whose input already carries a legacy
+    # mask, the secret is that mask text: a read view must not hand it back either.
     ("python-repr", "cfg = {'API_KEY': 'S3cretPass1Long'}", "S3cretPass1Long",
      dict(file_read=True, secret_file=True)),
     ("python-repr-force", "cfg = {'API_KEY': 'S3cretPass1Long'}", "S3cretPass1Long",
      dict(file_read=True, secret_file=True, force=True)),
     ("basic-pair-assign", "DB_CREDS=user:S3cretPass1Long", "S3cretPass1Long",
      dict(file_read=True, force=True)),
-    ("network-path", "url //app:S3cretPass1Long@host:8080", "S3cretPass1Long",
+    ("network-path-cleartext", "url //app:S3cretPass1Long@host:8080", "S3cretPass1Long",
+     dict(file_read=True, force=True)),
+    ("network-path-legacy-mask", "url //app:********@host:8080", "********",
      dict(file_read=True, force=True)),
     ("strict-url-userinfo", "https://app:S3cretPass1Long@host/x", "S3cretPass1Long",
      dict(file_read=True, redact_url_credentials=True)),
-    ("strict-url-param", "https://host/x?client_secret=***", "Ab12Cd34Ef56Gh",
+    ("strict-url-userinfo-legacy-mask", "https://app:***@host/x", "***",
+     dict(file_read=True, redact_url_credentials=True)),
+    ("strict-url-param", "https://host/x?client_secret=Ab12Cd34Ef56Gh", "Ab12Cd34Ef56Gh",
      dict(file_read=True, redact_url_credentials=True)),
     ("numeric-single-quoted", "{'token': 12345678901234567890}", "12345678901234567890",
      dict(file_read=True, secret_file=True)),
     ("numeric-double-quoted", '{"token": 12345678901234567890}', "12345678901234567890",
      dict(file_read=True, secret_file=True)),
     ("secret-header", "X-Api-Key: " + "A" * 24, "A" * 24, dict(file_read=True)),
+    ("secret-header-legacy-mask", "X-Api-Key: ***", "***", dict(file_read=True)),
+    ("auth-header-legacy-mask", "Authorization: Bearer ***", "***", dict(file_read=True)),
     ("telegram-token", _TG_BOT, "AAFakerTokenValue1234567890abcdefgh", dict(file_read=True)),
     ("kv-connstr", "Host=db;Username=app;Password=S3cretPass1;", "S3cretPass1",
      dict(file_read=True)),
+    ("kv-connstr-legacy-mask", "Host=db;Username=app;Password=***;", "***",
+     dict(file_read=True)),
     ("db-url-query", "postgres://app@db/prod?password=S3cretPass1", "S3cretPass1",
      dict(file_read=True)),
+    ("db-url-query-legacy-mask", "postgres://app@db/prod?password=***", "***",
+     dict(file_read=True)),
 ]
+
+
+def _assert_shape_is_not_vacuous(label, text, secret):
+    # Round-3 review C-04: an assertion about text the input never contained proves nothing.
+    assert secret in text, f"{label}: fixture is vacuous — secret absent from input"
 
 
 class TestRound3NoReusableMaskInAnyReadChannel:
     @pytest.mark.parametrize("label,text,secret,kwargs", _ROUND3_SHAPES)
     def test_both_entries_read_view_is_clean_sentinel(self, label, text, secret, kwargs):
+        _assert_shape_is_not_vacuous(label, text, secret)
         for entry in (redact_sensitive_text, redact_credential_shapes):
             out = entry(text, **kwargs)
             assert secret not in out, f"{label}/{entry.__name__}: cleartext: {out!r}"
@@ -605,8 +639,87 @@ class TestRound3NoReusableMaskInAnyReadChannel:
 
     @pytest.mark.parametrize("label,text,secret,kwargs", _ROUND3_SHAPES)
     def test_three_passes_are_stable(self, label, text, secret, kwargs):
+        _assert_shape_is_not_vacuous(label, text, secret)
         for entry in (redact_sensitive_text, redact_credential_shapes):
             one = entry(text, **kwargs)
             two = entry(one, **kwargs)
             three = entry(two, **kwargs)
             assert one == two == three, f"{label}/{entry.__name__}: not idempotent: {three!r}"
+
+
+class TestRound4ReviewCounterexamples:
+    """Every reproducer the round-3 review named, asserted the way it asked: the fixture's
+    credential must be present in the INPUT first (so the assertion cannot run empty), then
+    absent from the read view, replaced by a structurally valid generated sentinel.
+
+    Covers C-01 (legacy mask echoed; repr star-substring exemption), C-03 (forged wrappers at
+    both header entries; sentinel username exempting a cleartext password) and the C-04 test
+    gap itself.
+
+    ``repr-*`` fixtures run at the credential-store boundary (``secret_file``) because that is
+    where the mapping-repr pass is active by channel policy; the header/userinfo families run
+    at every read channel."""
+
+    _S = "S3cretPass1"                       # the material smuggled inside a forged wrapper
+    _FORGED = chr(0xab) + "redacted:" + _S + chr(0x2026) + chr(0xbb)
+
+    _ALL_READ = (
+        ("file_read", dict(file_read=True)),
+        ("secret_file", dict(file_read=True, secret_file=True)),
+        ("force", dict(file_read=True, secret_file=True, force=True)),
+    )
+    _STORE_READ = (
+        ("secret_file", dict(file_read=True, secret_file=True)),
+        ("force", dict(file_read=True, secret_file=True, force=True)),
+    )
+
+    @pytest.mark.parametrize("label,text,channels", [
+        ("auth-inline", f"Authorization: Bearer {_FORGED}", _ALL_READ),
+        ("cookie-inline", f"Cookie: session={_FORGED}", _ALL_READ),
+        ("api-header-line", f"X-Api-Key: {_FORGED}", _ALL_READ),
+        ("auth-legacy-mask", "Authorization: Bearer ***", _ALL_READ),
+        ("api-header-legacy-mask", "X-Api-Key: ***", _ALL_READ),
+        ("sentinel-user-cleartext-pass",
+         "https://" + chr(0xab) + "redacted-secret" + chr(0xbb) + ":" + _S + "@host/db", _ALL_READ),
+        ("repr-star-substring", "cfg = {'API_KEY': '" + _S + "***tail'}", _STORE_READ),
+        ("repr-legacy-mask", "cfg = {'API_KEY': '***'}", _STORE_READ),
+    ])
+    @pytest.mark.parametrize("channel,kwargs",
+                             [("file_read", dict(file_read=True)),
+                              ("secret_file", dict(file_read=True, secret_file=True)),
+                              ("force", dict(file_read=True, secret_file=True, force=True))])
+    def test_read_view_carries_no_cleartext_and_no_reusable_mask(self, label, text, channels,
+                                                                channel, kwargs):
+        if (channel, kwargs) not in channels:
+            pytest.skip(f"{label} is not guarded by the {channel} boundary")
+        for entry in (redact_sensitive_text, redact_credential_shapes):
+            assert self._S in text or label.endswith("legacy-mask"), \
+                f"{label}: fixture is vacuous"
+            out = entry(text, **kwargs)
+            assert self._S not in out, f"{label}/{channel}/{entry.__name__}: leaked: {out!r}"
+            assert "***" not in out, f"{label}/{channel}/{entry.__name__}: reusable mask: {out!r}"
+            assert chr(0xab) in out, f"{label}/{channel}/{entry.__name__}: not masked: {out!r}"
+            assert out.count(chr(0xab)) == out.count(chr(0xbb)), (
+                f"{label}/{channel}/{entry.__name__}: marker structure broken: {out!r}")
+
+    def test_display_channels_keep_historical_star_bytes(self):
+        # R3: none of the above may change what a chat/terminal/log channel renders.
+        for text in ("Authorization: Bearer ***", "cfg = {'API_KEY': '***'}",
+                     "X-Api-Key: *** see docs"):
+            assert redact_sensitive_text(text) == text, f"display bytes changed: {text!r}"
+            assert redact_sensitive_text(text, force=True) == text, f"force bytes changed: {text!r}"
+
+    def test_read_view_of_legacy_mask_is_stable_on_second_read(self):
+        # Conversion must land on a member of the generated set, or the next read re-masks it.
+        once = redact_sensitive_text("Authorization: Bearer ***", file_read=True)
+        assert redact_sensitive_text(once, file_read=True) == once, "converted mask is not inert"
+
+    def test_legacy_mask_in_config_file_read_is_converted(self):
+        # The file-tools read channel is secret_file + file_read: a config that already holds
+        # '***' must not be handed back as writable-back corruption material (C-01).
+        for text in ("password = ***", "Password=***\n", 'api_key: "***"'):
+            out = redact_sensitive_text(text, file_read=True, secret_file=True)
+            assert "***" not in out, f"echoed legacy mask: {text!r} -> {out!r}"
+            assert chr(0xab) in out, f"nothing emitted: {text!r} -> {out!r}"
+            assert redact_sensitive_text(out, file_read=True, secret_file=True) == out, \
+                f"second read unstable: {out!r}"

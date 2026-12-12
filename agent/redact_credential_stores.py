@@ -88,10 +88,14 @@ def redact_credential_store_lines(text: str, mask, should_redact) -> str:
     whatever it looks like, so a weak human password is masked too. ``should_redact(key, value)``
     is agent.redact's assignment gate, applied to the INI pass. AWS ``credential_process`` command
     lines are left to the caller (``aws_credential_process_keys``)."""
+    from agent.redact import _is_generated_sentinel, _mask_token_nonreusable
+    # Round-3 review C-01: the mask function tells us the channel. A read view (sentinel mask)
+    # must convert an ``***`` it finds in the file instead of echoing it back for re-write.
+    read_view = mask is _mask_token_nonreusable
+
     def _sub(m):
         value = m.group(2)
-        from agent.redact import _is_generated_sentinel
-        if value == "***" or _is_generated_sentinel(value):
+        if _is_generated_sentinel(value) or (value == "***" and not read_view):
             return m.group(0)
         return m.group(1) + mask(value)
 
@@ -105,7 +109,7 @@ def redact_credential_store_lines(text: str, mask, should_redact) -> str:
             secret = keyword == "password" or (prev == "password" and value not in _NETRC_KEYWORDS)
             # A bare ``=``/``:`` is an INI ``password = x`` line, left to the INI pass; ``:x`` is a password.
             bare = value.lstrip("=:")  # ``=«redacted-secret»``: the INI pass already masked ``password =x``
-            if secret and bare and bare != "***" and not _is_generated_sentinel(bare):
+            if secret and bare and not _is_generated_sentinel(bare) and (bare != "***" or read_view):
                 out.append(line[pos:tok.start()] + mask(value))
                 pos = tok.end()
             keyword = None if keyword else value if value in _NETRC_KEYWORDS else None
