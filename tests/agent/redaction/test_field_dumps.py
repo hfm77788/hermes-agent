@@ -50,11 +50,20 @@ def test_mask_preserves_dump_format(prefix, value, secret_file):
     'field token: STRING = <your token>',
     'field password: CONCEALED = ${API_KEY}',
     'field password: CONCEALED = "$DB_PASSWORD"',
-    'field password: "***"', 'field password: "${PASSWORD}"',
+    'field password: "${PASSWORD}"',
     'field password: CONCEALED = "os.getenv(\'PASSWORD\')"',
     'field token: "CPU"', 'field token: STRING = "/home/user/token"',
 ])
 def test_placeholders_and_prose_unchanged(text, secret_file):
     assert redact_sensitive_text(text, force=True, file_read=secret_file,
                                  secret_file=secret_file) == text
+    assert redact_terminal_output(text + URL_LINE, "python dump.py", force=True) == text + URL_LINE
+
+
+def test_legacy_mask_is_converted_on_the_read_channel():
+    """Round-4 review D-02: a typed dump's complete legacy mask is a mask, not prose — the
+    read channel re-renders the non-reusable sentinel; display/terminal keep the old bytes."""
+    text = 'field password: "***"'
+    assert redact_sensitive_text(text, force=True, file_read=True, secret_file=True) == \
+        'field password: "«redacted-secret»"'
     assert redact_terminal_output(text + URL_LINE, "python dump.py", force=True) == text + URL_LINE

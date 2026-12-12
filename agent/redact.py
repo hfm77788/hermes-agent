@@ -32,6 +32,7 @@ from agent.redact_headers import (
     _COOKIE_HEADER_JSON_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE, _SECRET_HEADER_JSON_RE,
     _SECRET_HEADER_JSON_UNTERMINATED_RE, is_reference_value, json_header_value_is_credential,
     redact_auth_header_value, redact_cookie_assignments, redact_header_credentials,
+    collapse_legacy_marker_tails,
 )
 from agent.redact_partial_keys import _redact_partial_private_keys
 from agent.redact_hermes_home import _is_under_hermes_home
@@ -1323,7 +1324,7 @@ def _is_generated_sentinel(value: str) -> bool:
     return value in _generated_sentinels()
 
 
-def _redact_json_string_value(m: re.Match, *, mask=_mask_token) -> str:
+def _redact_json_string_value(m: re.Match, *, mask=_mask_token, read_view: bool = False) -> str:
     """Mask a captured JSON string value without breaking its escapes."""
     encoded_value = m.group(2)
     try:
@@ -1332,7 +1333,7 @@ def _redact_json_string_value(m: re.Match, *, mask=_mask_token) -> str:
         # The regex also accepts malformed escape pairs. Keep redaction
         # fail-safe while emitting a syntactically valid replacement value.
         value = encoded_value
-    if not json_header_value_is_credential(m.group(1), value):
+    if not json_header_value_is_credential(m.group(1), value, read_view=read_view):
         return m.group(0)
     masked = json.dumps(mask(value), ensure_ascii=False)[1:-1]
     return m.group(1) + masked + m.group(3)
@@ -1403,7 +1404,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
     truncated key and could write it back as a dead credential (#35519)."""
     mask = _mask_token_nonreusable if mask_nonreusable else _mask_token
     if "=" in text:
-        text = redact_cookie_assignments(text, mask)
+        text = redact_cookie_assignments(text, mask, read_view=mask is _mask_token_nonreusable)
         if "://" not in text and _CFG_SECRET_WORD_RE.search(text):  # before the ENV passes: their ``\S+``
             text = redact_spaced_cfg_assignments(text, mask)        # value stops at a quoted value's space
         _redact_env = _assignment_sub(lambda g: f"{g[0]}={g[1]}{mask(g[2])}{g[1]}", check_keyword=True,
@@ -1431,7 +1432,9 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
 
     if ":" in text and '"' in text:
         for pattern in (_SECRET_HEADER_JSON_RE, _COOKIE_HEADER_JSON_RE):
-            text = pattern.sub(lambda m: _redact_json_string_value(m, mask=mask), text)
+            text = pattern.sub(
+                lambda m: _redact_json_string_value(
+                    m, mask=mask, read_view=mask is _mask_token_nonreusable), text)
         for pattern in (_SECRET_HEADER_JSON_UNTERMINATED_RE, _COOKIE_HEADER_JSON_UNTERMINATED_RE):
             text = pattern.sub(lambda m: _redact_unterminated_json_string_value(m, mask=mask), text)
         redact_json = _assignment_sub(lambda g: f'{g[0]}: "{mask(g[1])}"', check_keyword=False,
@@ -1644,6 +1647,11 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     # One mask text for every star-hardcoded branch in this entry (round-2 review B-01): the
     # read view uses the sentinel, all display/log/egress callers keep the historical bytes.
     _read_marker = _mask_token_nonreusable("") if file_read else "***"
+    if file_read:
+        # Round-4 review D-03: collapse a legacy marker + plaintext tail on a secret-header line
+        # BEFORE any per-shape pass rewrites the marker (the auth pass runs first and would
+        # otherwise leave the tail behind as prose).
+        text = collapse_legacy_marker_tails(text, _read_marker)
 
     # Key blocks first: a body line holding a token prefix (``gAAAA``) would otherwise be masked into
     # ``gAAAAh...Y2Nj`` and end the partial-key run there, leaving the lines past it visible.
@@ -1677,7 +1685,8 @@ def redact_credential_shapes(text: str, *, force: bool = False, code_file: bool 
     text = _redact_cli_secrets(text, _mask_token_nonreusable if file_read else None)
     # Labelled field dumps (``field password: TYPE = "v"``) are script output, so not code_file-gated (#157615).
     text = redact_labelled_fields(text, _mask_token_nonreusable if file_read else _mask_token,
-                                  _key_has_secret_keyword, _has_password_keyword, _should_redact_assignment)
+                                  _key_has_secret_keyword, _has_password_keyword, _should_redact_assignment,
+                                  read_view=file_read)
 
     if force and "=" in text:
         # ``NAME=user:pass`` under an innocuous name (#125664): shape-only, so force-only — every

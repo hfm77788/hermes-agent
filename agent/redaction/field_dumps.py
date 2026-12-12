@@ -29,11 +29,13 @@ _LABELLED_FIELD_RE = re.compile(
 
 
 def redact_labelled_fields(text: str, mask, key_has_secret_keyword, has_password_keyword,
-                           should_redact_assignment) -> str:
+                           should_redact_assignment, read_view: bool = False) -> str:
     """Mask the value of each labelled field dump whose key names a secret; keep the rest verbatim.
 
     The key/value policy helpers are agent.redact's own, passed in by its caller so this module
-    never imports the facade back.
+    never imports the facade back. ``read_view`` (round-4 review D-02) is forwarded to the
+    shared assignment gate so a typed dump's legacy ``***`` value is converted to the
+    non-reusable sentinel on read channels; display callers keep the historical text.
     """
     if ":" not in text or not _LABELLED_FIELD_RE.search(text):
         return text
@@ -49,7 +51,7 @@ def redact_labelled_fields(text: str, mask, key_has_secret_keyword, has_password
             return m.group(0)
         # A typed dump's ``= value`` is judged as a token value, whatever its key's name exemptions.
         policy_key = "api_token" if "=" in sep and not has_password_keyword(key) else key
-        if not should_redact_assignment(policy_key, inner, check_keyword=True):
+        if not should_redact_assignment(policy_key, inner, check_keyword=True, read_view=read_view):
             return m.group(0)
         return f"{key}{sep}{quote}{mask(inner)}{quote}"
 

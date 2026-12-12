@@ -177,9 +177,14 @@ _SECRET_HEADER_JSON_UNTERMINATED_RE = re.compile(
 # class avoids repeatedly scanning whole suffixes for '=' on malformed input.
 _COOKIE_HEADER_LINE_RE = re.compile(
     r"(^[ \t]*(?:[<>][ \t]+)?(?:Set-)?Cookie:[ \t]*)"
-    r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^\r\n]*)",
+    r"([!#$%&'*+\-.^_`|~0-9A-Za-z]+=[^\r\n]*"
+    r"|\*{3}(?=[ \t]*(?:;|\r?$))|\[REDACTED\][^\r\n]*)",
     re.IGNORECASE | re.MULTILINE,
 )
+# Round-4 review D-02: a bare legacy marker (``Cookie: ***``) matched no cookie regex — the
+# pair alternation needs ``name=value`` — so the read view echoed it verbatim. The marker
+# alternatives above let the shared entry convert it; the display channel still renders the
+# historical bytes because ``_already_masked_value`` treats a complete star mask as inert.
 
 # Shell commands commonly embed a header in a quoted ``-H`` argument. Separate
 # delimiter-specific patterns cannot scan across another candidate opener, so
@@ -263,9 +268,13 @@ def _already_masked_value(value: str, read_channel: bool = False) -> bool:
     """
     if not value:
         return False
-    if value == "[REDACTED]" or value.startswith("[REDACTED"):
-        # The prose marker is not credential-derived and no channel rewrites it; the write
-        # guard (C-05) is the layer that alerts on it.
+    if value == "[REDACTED]":
+        # Round-4 review D-03: EXACT prose marker only. A prefix test let forgeries through
+        # ("[REDACTED" + secret, and a secret glued/attached after the closing bracket): the
+        # same counterexamples were masked at the baseline and in round 3. The truncated
+        # ``[REDACTED`` capture keeps its full-boundary check in ``_already_masked_auth_value``,
+        # and the display channel still accepts marker + whitespace + prose through
+        # ``_MASKED_VALUE_RE`` (baseline bytes), never a bracket prefix without the space.
         return True
     head = _HEAD_TOKEN_RE.match(value)
     if head and _is_inert_mask_token(head.group("head")):
@@ -320,11 +329,39 @@ def _mask_unquoted_curl_header_value(m: re.Match, marker: str = "***") -> str:
     return m.group(1) + marker
 
 
+# Round-4 review D-03: a read view must not hand back a plaintext suffix after a legacy
+# marker inside a secret-header value. The display channel keeps the historical bytes —
+# baseline parity — so this rule runs only when the channel marker is not the display star
+# form. It consumes from the first complete legacy marker to the end of that line.
+_LEGACY_MARKER_TAIL_RE = re.compile(
+    rf"(^[ \t]*(?:[<>][ \t]+)?(?:proxy-authorization|authorization|{_SECRET_HEADER_NAMES}"
+    rf"|(?:Set-)?Cookie)[ \t]*:[ \t]*[^\r\n]*?)"
+    r"(\*{3}|\[REDACTED\])(?=[ \t]+\S)[^\r\n]*",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def collapse_legacy_marker_tails(text: str, marker: str) -> str:
+    """Read-channel wrapper hardening (round-4 review D-03): collapse a complete legacy
+    marker plus a plaintext tail on a secret-header line into one sentinel.
+
+    Runs BEFORE the per-shape header passes so a pass that rewrites the marker first
+    cannot leave the tail behind. ``marker`` is the display ``***`` for display/log
+    channels, where the historical bytes stay unchanged (baseline parity)."""
+    if marker == "***":
+        return text
+    return _LEGACY_MARKER_TAIL_RE.sub(lambda m: m.group(1) + marker, text)
+
+
 def redact_header_credentials(text: str, marker: str = "***") -> str:
     """Mask secret-header and cookie-header values in raw, curl and inline forms; the JSON
     forms run with the assignment passes in agent/redact.py. ``marker`` is this channel's mask
     text: ``***`` for display/log views, the read-view sentinel under ``file_read`` so a copied
     view cannot be written back as a reusable star mask (gov t_53ef344a re-open)."""
+    if marker != "***":
+        # Read channel only, FIRST pass: the marker + plaintext tail collapses to one sentinel
+        # before the per-shape passes rewrite the marker itself. Display/log bytes untouched.
+        text = collapse_legacy_marker_tails(text, marker)
     text = _SECRET_HEADER_LINE_RE.sub(
         lambda m: _redact_header_line_value(m, marker),
         text,
@@ -367,46 +404,58 @@ _COOKIE_ASSIGN_RE = re.compile(
 )
 
 
-def cookie_value_is_credential(value: str, *, qualified: bool = False) -> bool:
+def cookie_value_is_credential(value: str, *, qualified: bool = False,
+                               read_view: bool = False) -> bool:
     """A bare ``cookie`` key is weak, so the value shape decides as it does for ``token=``:
     a ``name=value`` pair is a cookie payload; ``getCookie()``, ``None``, ``$(cat jar)`` and
     ``chocolate`` are code or prose, while an opaque token is masked. A qualified
-    ``SESSION_COOKIE`` is as strong as ``SESSION_TOKEN`` and masks any literal value."""
+    ``SESSION_COOKIE`` is as strong as ``SESSION_TOKEN`` and masks any literal value.
+
+    ``read_view`` (round-4 review D-02) forbids treating a legacy ``***`` as inert there:
+    the shared gate re-renders it as the sentinel so a read view never hands back reusable
+    corruption material; the display channel keeps its historical bytes."""
     from agent.redact import _is_generated_sentinel, _should_redact_assignment
     if _is_generated_sentinel(value):
         return False
     key = "session_token" if qualified else "cookie"
-    return ("=" in value and not value.startswith("$")) or _should_redact_assignment(key, value, check_keyword=False)
+    return (("=" in value and not value.startswith("$"))
+            or _should_redact_assignment(key, value, check_keyword=False, read_view=read_view))
 
 
-def json_header_value_is_credential(key: str, value: str) -> bool:
+def json_header_value_is_credential(key: str, value: str, read_view: bool = False) -> bool:
     """Gate for a JSON ``"<header>": "<value>"`` field: cookie fields follow the cookie value
     shape; an API-key header masks every value but a whole ``${API_KEY}`` / env-lookup
-    placeholder (no path exemption: ``/abc…`` is a valid key shape)."""
+    placeholder (no path exemption: ``/abc…`` is a valid key shape).
+
+    ``read_view`` (round-4 review D-02): the legacy ``***`` mask is inert on the display
+    channel only — a read view converts it to the non-reusable sentinel like every sibling
+    pass, so the global "no reusable mask in a read view" invariant holds here too."""
     from agent.redact import _ENV_LOOKUP_VALUE_RE, _SHELL_VAR_REF
     if "cookie" in key.lower():
-        return cookie_value_is_credential(value)
+        return cookie_value_is_credential(value, read_view=read_view)
     # An earlier pass's marker keeps its vendor label (``«redacted:ghp_…»``), as main's field pass does.
     from agent.redact import _is_generated_sentinel
-    return not (value == "***" or _is_generated_sentinel(value) or _ENV_LOOKUP_VALUE_RE.match(value)
+    if value == "***":
+        return read_view
+    return not (_is_generated_sentinel(value) or _ENV_LOOKUP_VALUE_RE.match(value)
                 or re.fullmatch(_SHELL_VAR_REF, value))
 
 
-def _redact_cookie_assignment(m: "re.Match[str]", mask) -> str:
+def _redact_cookie_assignment(m: "re.Match[str]", mask, read_view: bool = False) -> str:
     """Mask a ``cookie=`` value; a lone quoted value keeps its quotes, and a shell word joining
     quoted and bare parts (``'sid='\\''opaque'``) is masked as one word."""
     joined = m.group("q") is None or m.group("tail")
     value = m.group(0)[len(m.group(1)):] if joined else m.group("quoted")
-    if not cookie_value_is_credential(value, qualified="_" in m.group(1)):
+    if not cookie_value_is_credential(value, qualified="_" in m.group(1), read_view=read_view):
         return m.group(0)
     q = "" if joined else m.group("q")
     return f"{m.group(1)}{q}{mask(value)}{q}"
 
 
-def redact_cookie_assignments(text: str, mask) -> str:
+def redact_cookie_assignments(text: str, mask, read_view: bool = False) -> str:
     """``cookie=`` / ``*_COOKIE=`` assignment values (an ``=`` gated assignment pass in
     agent/redact.py)."""
-    return _COOKIE_ASSIGN_RE.sub(lambda m: _redact_cookie_assignment(m, mask), text)
+    return _COOKIE_ASSIGN_RE.sub(lambda m: _redact_cookie_assignment(m, mask, read_view), text)
 
 
 # Mirrors the _AUTH_SCHEME_WORD alternatives in agent/redact.py on purpose: a bare scheme

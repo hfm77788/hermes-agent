@@ -723,3 +723,69 @@ class TestRound4ReviewCounterexamples:
             assert chr(0xab) in out, f"nothing emitted: {text!r} -> {out!r}"
             assert redact_sensitive_text(out, file_read=True, secret_file=True) == out, \
                 f"second read unstable: {out!r}"
+
+
+class TestRound5ReviewCounterexamples:
+    """Round-4 review D-02/D-03: every legacy-mask slot a read view can see is converted to the
+    sentinel, and a forged bracket wrapper never carries a plaintext tail through — while the
+    display channel keeps the baseline bytes for prose shapes.
+
+    The fake carries no vendor prefix on purpose: no other pass can mask it, so a passing
+    assertion is evidence about these passes only.
+    """
+
+    _F = "FakeOpaque-7Kd93mPqXv2Lz84RtNw6YbH1Sg"
+    _READ = dict(file_read=True, secret_file=True)
+
+    _LEGACY_SLOTS = [
+        ("raw-cookie", "Cookie: ***"),
+        ("set-cookie", "Set-Cookie: ***"),
+        ("cookie-tail", "Cookie: ***; Path=/"),
+        ("cookie-assignment", "cookie=***"),
+        ("session-cookie", "SESSION_COOKIE=***"),
+        ("json-x-api-key", '{"x-api-key": "***"}'),
+        ("json-cookie", '{"Cookie": "***"}'),
+        ("typed-field-password", 'field password: CONCEALED = "***"'),
+        ("typed-field-token", 'field token: TYPE = "***"'),
+    ]
+
+    @pytest.mark.parametrize("label,text", _LEGACY_SLOTS)
+    def test_legacy_mask_every_slot_converts_on_read(self, label, text):
+        assert "***" in text, f"{label}: fixture is vacuous — input holds no legacy mask"
+        for entry in (redact_sensitive_text, redact_credential_shapes):
+            out = entry(text, **self._READ)
+            assert "***" not in out, f"{label}/{entry.__name__}: echoed legacy mask: {out!r}"
+            assert chr(0xab) in out, f"{label}/{entry.__name__}: not masked at all: {out!r}"
+            assert entry(out, **self._READ) == out, f"{label}/{entry.__name__}: unstable re-read"
+
+    @pytest.mark.parametrize("label,text", _LEGACY_SLOTS)
+    def test_legacy_mask_every_slot_display_bytes_unchanged(self, label, text):
+        # R3: the display/log channels must keep rendering exactly what they did before.
+        assert redact_sensitive_text(text) == text, f"{label}: display bytes changed"
+        assert redact_sensitive_text(text, force=True) == text, f"{label}: force bytes changed"
+
+    @pytest.mark.parametrize("label,template", [
+        ("bearer-glued", "Authorization: Bearer ***{secret}"),
+        ("api-key-glued", "x-api-key: ***{secret}"),
+        ("api-key-space", "x-api-key: *** {secret}"),
+        ("api-key-star-space", "x-api-key: *** {secret}"),
+        ("cookie-glued", "Cookie: [REDACTED]{secret}"),
+    ])
+    def test_wrapper_never_passes_a_plaintext_tail_on_read(self, label, template):
+        text = template.format(secret=self._F)
+        assert self._F in text, f"{label}: fixture is vacuous"
+        for kwargs in (dict(file_read=True), dict(file_read=True, secret_file=True),
+                       dict(file_read=True, secret_file=True, force=True)):
+            out = redact_sensitive_text(text, **kwargs)
+            assert self._F not in out, f"{label}/{kwargs}: leaked: {out!r}"
+            assert "***" not in out, f"{label}/{kwargs}: reusable mask: {out!r}"
+
+    def test_display_channel_keeps_baseline_wrapper_semantics(self):
+        # Baseline semantics kept: a complete star marker glued to text is masked, a complete
+        # marker followed by whitespace + prose is display text and stays byte-identical.
+        glued = "Authorization: Bearer ***" + self._F
+        spaced = "x-api-key: *** " + self._F
+        assert self._F not in redact_sensitive_text(glued)
+        assert self._F not in redact_sensitive_text(glued, force=True)
+        assert redact_sensitive_text(spaced) == spaced
+        assert redact_sensitive_text(spaced, force=True) == spaced
