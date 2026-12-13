@@ -272,47 +272,140 @@ _CLI_SECRET_ARGV_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ── Unified tokenized fold gate (r9 review I-02, structural consolidation) ──────────
+# Rounds 6→9 each shipped a fold blocker inside a hand-written whitespace boundary of
+# ONE of the four former regex sites below: the glued wrapper payload surviving the flag
+# cut (r6 F-05), the short login flag and the sentinel + ``PRIVATE KEY]`` residue echoed
+# first-token (r7 G-03), a blind single-token fold cascading over the whole plaintext
+# argument run on re-read (r8 H-03), and — the third consecutive recurrence that forced
+# this refactor — a backtrackable ``gap`` that ran past its own PRIVATE/flag lead guard
+# plus a ``tail`` class that ate the separator run in front of a quote (r9 I-02). ONE
+# deterministic scanner owns every boundary now: horizontal whitespace runs are consumed
+# ATOMICALLY (nothing can re-anchor mid-run), each stop boundary — scheme URL, CLI flag,
+# quote, PRIVATE prose, line end — is evaluated on the complete token AFTER the full run,
+# the separator bytes in front of a stop token are preserved byte-for-byte, a
+# pure-whitespace payload never folds, and a region folds in a single application, so
+# re-reading the output is the identity (verified per case in TestRound10).
+_FOLD_SENT_RE = re.compile(r"«redacted[^»]*»", re.IGNORECASE)
+_FOLD_PEM_MARK_RE = re.compile(r"\[REDACTED PRIVATE KEY\]", re.IGNORECASE)
+_FOLD_SCHEME_RE = re.compile(r"(?:https?|ftp|wss?)://", re.IGNORECASE)
+# Backward probes anchoring a fold site: a secret flag (r6 F-05 — the lookbehind classes
+# are exactly the ones _CLI_SECRET_FLAG_RE uses) or the container-login short flag
+# (r7 G-03 — same gate _CLI_LOGIN_P_RE uses). ``\Z`` pins the probe flush to the site.
+_FOLD_WRAP_FLAG_BEFORE_RE = re.compile(
+    rf"(?:(?<![\w-])--|(?<![\w\-)}}\]])-){_CLI_SECRET_FLAG_NAMES}(?:\s*=|\s+)\Z",
+    re.IGNORECASE,
+)
+_FOLD_LOGIN_BEFORE_RE = re.compile(
+    r"\b(?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p[ \t]*\Z",
+    re.IGNORECASE,
+)
+_FOLD_BREAK_CHARS = " \t\r\n'\""
+_FOLD_PROBE_WINDOW = 8192  # login/flag context is re-scanned at most this far back
+
+
+def _fold_ws_run(text: str, i: int, n: int) -> int:
+    while i < n and text[i] in " \t":
+        i += 1
+    return i
+
+
+def _fold_residue_end(text: str, p: int, n: int, *, allow_payload: bool):
+    """End index of the foldable residue starting right after a sentinel that ends at
+    ``p``, or ``None`` when the region must stay byte-identical.
+
+    Whitespace runs are atomic: each iteration consumes the FULL ``[ \\t]*`` run and
+    evaluates every stop boundary on the complete token that follows it, so no lead
+    guard can be outflanked mid-run the way the old backtrackable ``gap`` was. The
+    first segment must carry at least one horizontal-whitespace byte — a payload glued
+    to the sentinel belongs to the flag value passes, as it always has.
+    ``allow_payload`` (login ``-p`` context) folds any non-boundary word; without it
+    only the machine-generated ``PRIVATE KEY]`` residue header opens the fold, and
+    words continue folding only past that header. Stops — keeping their separating
+    whitespace byte-for-byte — at a scheme URL, a flag token, a quote, or the line end.
+    A bare ``PRIVATE KEY]`` with nothing glued after it before a stop is prose.
+    """
+    i = p
+    folded = False
+    pem_done = False
+    while True:
+        w = _fold_ws_run(text, i, n)
+        if w == i and i == p:
+            # Glued payload belongs to the per-flag maskers, never to a fold.
+            return None
+        if w >= n or text[w] in "\r\n":
+            # End of text or end of line: fold through the last folded token only;
+            # whitespace before a stop boundary is preserved byte-for-byte.
+            return i if folded else None
+        c = text[w]
+        if c in "'\"" or c == "-" or _FOLD_SCHEME_RE.match(text, w):
+            return i if folded else None
+        t = w
+        while t < n and text[t] not in _FOLD_BREAK_CHARS:
+            t += 1
+        if not pem_done and text[w:t].upper() == "PRIVATE":
+            k = _fold_ws_run(text, t, n)
+            if k > t and text[k:k + 4].upper() == "KEY]":
+                pem_done = True
+                i = k + 4
+                continue
+            return i if folded else None
+        if not (allow_payload or pem_done):
+            return i if folded else None
+        folded = True
+        i = t
+
+
+def _fold_cli_residues(text: str, mask) -> str:
+    """The single read-channel CLI fold pass: wrapper-marker glue, sentinel
+    ``PRIVATE KEY]`` residue, and login ``-p`` sentinel residue (the former four regex
+    sites). Display bytes never enter here; the caller gates on ``mask is not None``."""
+    if "«" not in text and "[" not in text:
+        return text
+    n = len(text)
+    pieces = []
+    pos = 0
+    while pos < n:
+        sent = _FOLD_SENT_RE.search(text, pos)
+        mark = _FOLD_PEM_MARK_RE.search(text, pos)
+        if sent is None and mark is None:
+            break
+        if mark is not None and (sent is None or mark.start() < sent.start()):
+            # Wrapper marker: folds only a glued single-token payload (r6 F-05), and only
+            # right behind a secret flag or the login short flag (r7 G-03). A marker that
+            # ends at a whitespace boundary is prose (§2.1).
+            site_start, site_end = mark.start(), mark.end()
+            lo = max(0, site_start - _FOLD_PROBE_WINDOW)
+            t = site_end
+            while t < n and text[t] not in _FOLD_BREAK_CHARS:
+                t += 1
+            if t > site_end and (
+                _FOLD_LOGIN_BEFORE_RE.search(text[lo:site_start])
+                or _FOLD_WRAP_FLAG_BEFORE_RE.search(text[lo:site_start])
+            ):
+                pieces.append(text[pos:site_start])
+                pieces.append(mask("[REDACTED PRIVATE KEY]" + text[site_end:t]))
+                pos = t
+            else:
+                pieces.append(text[pos:site_end])
+                pos = site_end
+            continue
+        site_start, site_end = sent.start(), sent.end()
+        # The login gate above cannot cross a newline or a shell separator, so the probe
+        # window starts right after the last one (bounded by _FOLD_PROBE_WINDOW).
+        seg = max(text.rfind("\n", 0, site_start), text.rfind(";", 0, site_start),
+                  text.rfind("|", 0, site_start), text.rfind("&", 0, site_start))
+        lo = max(seg + 1, site_start - _FOLD_PROBE_WINDOW)
+        allow = bool(_FOLD_LOGIN_BEFORE_RE.search(text[lo:site_start]))
+        end = _fold_residue_end(text, site_end, n, allow_payload=allow)
+        pieces.append(text[pos:site_start])
+        pieces.append(sent.group(0))
+        pos = end if end is not None else site_end
+    pieces.append(text[pos:])
+    return "".join(pieces)
+
+
 # Cheap pre-gates: every flag the regexes above can match contains one of these.
-# Round-6 review F-05: ``--password=[REDACTED PRIVATE KEY]Secret`` — the flag value class
-# cuts ``[REDACTED`` at its space and the baseline prefix peek returned it verbatim, so
-# the glued payload survived every CLI read channel. Fold the complete wrapper to one
-# non-reusable sentinel; a marker that ends at a whitespace boundary is prose (§2.1).
-_CLI_PEM_WRAPPER_RE = re.compile(
-    rf"(?P<pre>(?:(?<![\w-])--|(?<![\w\-)}}\]])-){_CLI_SECRET_FLAG_NAMES}(?P<sep>\s*=|\s+))"
-    r"\[REDACTED PRIVATE KEY\](?P<tail>[^\s'\"]*)",
-    re.IGNORECASE,
-)
-# Round-7 review G-03: ``docker login -p`` is not in _CLI_SECRET_FLAG_NAMES (a bare ``p``
-# would mis-hit -path/-port flags), so the wrapper fold above never sees the short login
-# flag — the glued/space payload after ``-p[REDACTED PRIVATE KEY]`` was echoed by the read
-# channel. Same fold semantics, scoped to the login gate the _CLI_LOGIN_P_RE already uses.
-_CLI_LOGIN_PEM_WRAPPER_RE = re.compile(
-    r"(?P<pre>\b(?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p[ \t]*)"
-    r"\[REDACTED PRIVATE KEY\](?P<tail>[^\s'\"]*)",
-    re.IGNORECASE,
-)
-# G-03 first-token pass-through: a login/flag value that IS a sentinel ends at the token
-# boundary, so the wrapper residue `` PRIVATE KEY]<payload>`` following it on the same line
-# survived every mask. Read channel folds sentinel + residue tail into the sentinel alone,
-# honoring the scheme-URL stop (the replay request argument) and never crossing a quote or
-# a line end. A residue-free prose ``«sent» PRIVATE KEY]`` at EOL stays byte-identical.
-_CLI_SENTINEL_PEM_TAIL_RE = re.compile(
-    r"(?P<sent>«redacted[^»]*»)[ \t]+PRIVATE[ \t]+KEY\][ \t]*"
-    r"(?P<tail>(?:(?![ \t]*(?:https?|ftp|wss?)://)[^\r\n\'\"])+)",
-    re.IGNORECASE,
-)
-# Round-8 review H-03: in the login -p context a sentinel ENDS the password argument, so the
-# first-token trust let any ordinary plaintext word after it pass — not just the
-# `` PRIVATE KEY]`` residue the fold above knows. Same family rule: read channel folds the
-# WHOLE residue region after the sentinel in ONE application (idempotent — no cascade on
-# re-read), stopping byte-for-byte at a scheme URL (and its separating blank), a following
-# flag, a quote, or the line end; a ``PRIVATE``-prose or flag lead never fires.
-_CLI_LOGIN_SENT_PAYLOAD_RE = re.compile(
-    r"(?P<pre>\b(?:docker|podman|nerdctl)\s+login\b[^\n;|&]*?\s-p[ \t]*«redacted[^»]*»)"
-    r"(?P<gap>[ \t]+)(?!PRIVATE\b|-)"
-    r"(?P<tail>(?:(?![ \t]*(?:https?|ftp|wss?)://)(?![ \t]+-)[^\r\n\'\"])+)",
-    re.IGNORECASE,
-)
 _CLI_SECRET_FLAG_GATE = re.compile(r"-{1,2}[A-Za-z]")
 _CLI_LOGIN_GATE = re.compile(r"(?:docker|podman|nerdctl)\s+login\b", re.IGNORECASE)
 
@@ -1106,17 +1199,10 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
         return _mask_flag_value(m, mask)
 
     if mask is not None:  # read channel only — display bytes never enter here
-        text = _CLI_PEM_WRAPPER_RE.sub(
-            lambda m: m.group(0) if not m.group("tail")
-            else m.group("pre") + mask("[REDACTED PRIVATE KEY]" + m.group("tail")),
-            text)
-        # Round-7 review G-03: the short login flag and the sentinel-then-residue form.
-        text = _CLI_LOGIN_PEM_WRAPPER_RE.sub(
-            lambda m: m.group(0) if not m.group("tail")
-            else m.group("pre") + mask("[REDACTED PRIVATE KEY]" + m.group("tail")),
-            text)
-        text = _CLI_SENTINEL_PEM_TAIL_RE.sub(lambda m: m.group("sent"), text)
-        text = _CLI_LOGIN_SENT_PAYLOAD_RE.sub(lambda m: m.group("pre"), text)
+        # Unified tokenized fold gate (r9 review I-02 structural consolidation):
+        # wrapper glue, sentinel PRIVATE KEY] residue, and login -p residue all
+        # share ONE atomic-whitespace scanner (_fold_cli_residues).
+        text = _fold_cli_residues(text, mask)
         if "?" in text:
             text = redact_view_prefixed_pass(
                 text,
@@ -1143,10 +1229,10 @@ def _redact_cli_secrets(text: str, mask=None) -> str:
             text = redact_view_prefixed_pass(text, lambda body: _CONNSTR_SECRET_KEY_RE.sub(sub, body))
     # A sentinel a mask above just produced can now sit in front of a wrapper residue
     # (``-p[REDACTED PRIVATE KEY] x`` masks to a sentinel, leaving `` PRIVATE KEY] x``
-    # behind as text). Fold again after the subs — same rule, idempotent on clean output.
+    # behind as text). Run the unified fold scanner again after the subs — same single
+    # rule, idempotent on clean output.
     if mask is not None:
-        text = _CLI_SENTINEL_PEM_TAIL_RE.sub(lambda m: m.group("sent"), text)
-        text = _CLI_LOGIN_SENT_PAYLOAD_RE.sub(lambda m: m.group("pre"), text)
+        text = _fold_cli_residues(text, mask)
     return text
 
 

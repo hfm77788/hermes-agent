@@ -1295,3 +1295,125 @@ class TestRound9ReviewCounterexamples:
         for label, text, _ in self._FOLD:
             out = redact_sensitive_text(text)
             assert out == text or self._STAR in out, f"display moved: {text!r} -> {out!r}"
+
+
+class TestRound10ReviewCounterexamples:
+    """Round-9 review I-02 (pool verdict 2026-12-13 04:58 attempt-1, [GOV-RESULT] FAIL,
+    two must_fix in ONE boundary family, cumulative af6426d5..).
+
+    I-02a — the sentinel-then-word fold swallowed the whitespace run BEFORE a quoted
+            argument; a later ``login -p`` fold then cascaded into the argument bytes,
+            and the legacy ``-p***`` shape folded further on the second read
+            (non-idempotent).
+    I-02b — the fold gap ``[ \\t]+`` could backtrack past its lookahead, so a multi-
+            or mixed-whitespace gap before a ``PRIVATE KEY]`` lead folded the prose
+            away even though a single space did not (regression vs r8).
+
+    The fix is structural: one deterministic tokenized scanner (_fold_cli_residues /
+    _fold_residue_end / _fold_ws_run) replaces the four legacy regexes — whitespace
+    runs are consumed ATOMICALLY (no partial-gap backtracking), stop boundaries are
+    evaluated on COMPLETE tokens only, and every stop keeps its separating whitespace
+    byte-for-byte (the fold end is the last folded token, never inside a run). This
+    class freezes the reviewer's verbatim expected matrix: 144 fold shapes, 48 lead
+    shapes, display-channel immobility, and the real read_file_tool chain on quote
+    shapes (both sentinel and legacy ``-p`` star markers).
+    """
+
+    _S = "Review" + "Probe9Qz7Lm2Xv8Nd4Rt6"
+    _T = "Second" + "Probe8Lm4Yx2"
+    _STAR = "*" * 3
+    _SENT = "\u00abred" + "acted-secret\u00bb"
+    _ALL_READS = (dict(file_read=True), dict(file_read=True, force=True),
+                  dict(file_read=True, secret_file=True),
+                  dict(file_read=True, secret_file=True, force=True))
+    _CLIS = ("docker", "podman", "nerdctl")
+
+    # tail shapes: (label, tail text after the gap, bytes that MUST survive the fold
+    # verbatim — including the separating whitespace before the stop token)
+    _TAILS = (
+        ("word", _S, ""),
+        ("multi", _S + " " + _T, ""),
+        ("url", _S + "  https://h/api", "  https://h/api"),
+        ("flag", _S + "  --flag v", "  --flag v"),
+        ("quote", _S + '  "argument"', '  "argument"'),
+        ("line", _S + "\r\nnext line", "\r\nnext line"),
+    )
+    _GAPS = (("1sp", " "), ("2sp", "  "), ("tab", "\t"), ("sptab", " \t "))
+
+    _MATRIX = []
+    for _cli in _CLIS:
+        for _mk, _marker in (("sent", _SENT), ("star", _STAR)):
+            for _gl, _gap in _GAPS:
+                for _tl, _tail, _keep in _TAILS:
+                    _MATRIX.append((
+                        _cli + "-" + _mk + "-" + _gl + "-" + _tl,
+                        _cli + " login -p" + _marker + _gap + _tail,
+                        _cli + " login -p" + _SENT + _keep,
+                    ))
+
+    _LEADS = ("--flag v", "PRIVATE KEY]", "https://h/api", '"argument"')
+    _LEAD_CASES = []
+    for _cli in _CLIS:
+        for _gl, _gap in _GAPS:
+            for _lead in _LEADS:
+                _LEAD_CASES.append((
+                    _cli + "-" + _gl + "-lead-" + _lead[:8],
+                    _cli + " login -p" + _SENT + _gap + _lead,
+                ))
+    del _cli, _mk, _marker, _gl, _gap, _tl, _tail, _keep, _lead
+
+    @pytest.mark.parametrize("label,text,expected", _MATRIX)
+    def test_r10_fold_matrix_verbatim(self, label, text, expected):
+        # Reviewer I-02 expected rule: out == cli+' login -p«redac…»'+remaining,
+        # remaining byte-for-byte (I-02a) — and stable forever after (idempotent).
+        for kwargs in self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                tag = f"{label}/{list(kwargs.values())}/{entry.__name__}"
+                out = entry(text, **kwargs)
+                assert out == expected, f"{tag}: expected {expected!r} got {out!r}"
+                assert self._S not in out, f"{tag}: leaked first probe: {out!r}"
+                assert self._T not in out, f"{tag}: leaked second probe: {out!r}"
+                assert self._STAR not in out, f"{tag}: literal stars survived: {out!r}"
+                assert self._SENT in out, f"{tag}: sentinel vanished: {out!r}"
+                assert entry(out, **kwargs) == out, \
+                    f"{tag}: second read moved: {entry(out, **kwargs)!r}"
+        for entry in (redact_sensitive_text, redact_credential_shapes):
+            assert entry(text) == text, \
+                f"{label}/{entry.__name__}: display bytes moved: {entry(text)!r}"
+
+    @pytest.mark.parametrize("label,text", _LEAD_CASES)
+    def test_r10_lead_matrix_byte_identical(self, label, text):
+        # I-02b: a gap followed by a bare lead token (no folded payload word) is
+        # prose — the whole line must survive byte-for-byte on every read channel.
+        for kwargs in self._ALL_READS:
+            for entry in (redact_sensitive_text, redact_credential_shapes):
+                out = entry(text, **kwargs)
+                assert out == text, \
+                    f"{label}/{list(kwargs.values())}/{entry.__name__}: lead folded: {out!r}"
+                assert entry(out, **kwargs) == out, f"{label}: second read moved"
+        for entry in (redact_sensitive_text, redact_credential_shapes):
+            assert entry(text) == text, f"{label}: display bytes moved"
+
+    def test_r10_real_tool_quote_shapes_keep_separator(self, tmp_path):
+        # I-02a through the actual read pipeline: every quote shape (both markers,
+        # all gaps, three CLIs) keeps '  "argument"' — including its leading
+        # whitespace — in the cross-task view, on disk untouched, re-read stable.
+        import json as _json
+        from tools.file_tools import read_file_tool
+        lines = []
+        for cli in self._CLIS:
+            for _, gap in self._GAPS:
+                for marker in (self._SENT, self._STAR):
+                    lines.append(cli + " login -p" + marker + gap + self._S + '  "argument"')
+        path = tmp_path / "r10-login-quotes.txt"
+        path.write_text(chr(10).join(lines), encoding="utf-8")
+        before = path.read_bytes()
+        view_a = _json.loads(read_file_tool(str(path), task_id="r10-task-a"))["content"]
+        view_b = _json.loads(read_file_tool(str(path), task_id="r10-task-b"))["content"]
+        assert view_a == view_b, "read view differs across task ids"
+        assert path.read_bytes() == before, "the read changed the file on disk"
+        assert self._S not in view_a, f"secret survived the real read: {view_a!r}"
+        assert self._STAR not in view_a, f"literal stars survived the real read: {view_a!r}"
+        assert redact_sensitive_text(view_a, file_read=True) == view_a, "real view re-read unstable"
+        for line in view_a.splitlines():
+            assert line.endswith('  "argument"'), f"quote separator lost: {line!r}"
