@@ -51,7 +51,7 @@ After difficult/iterative tasks, offer to save as a skill. If a skill you loaded
   email [names only]: email-inbox-triage, himalaya
   media [names only]: youtube-content
   note-taking [names only]: obsidian
-  productivity [names only]: document-to-action-items, google-workspace, maps, meeting-action-items, microsoft-office, pdf, product-price-monitor, teams-meeting-pipeline, weekly-review-planning
+  productivity [names only]: document-to-action-items, maps, meeting-action-items, microsoft-office, pdf, product-price-monitor, teams-meeting-pipeline, weekly-review-planning
   research [names only]: arxiv, competitor-news-monitor, grounded-citations
   social-media [names only]: xurl
   software-development [names only]: codebase-inspection, dogfood, github, requesting-code-review, simplify-code, spike, systematic-debugging, test-driven-development
