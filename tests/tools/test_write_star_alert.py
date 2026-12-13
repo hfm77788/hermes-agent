@@ -17,8 +17,8 @@ from pathlib import Path
 
 import pytest
 
-from tools.file_tools import patch_tool, write_file_tool
-from tools.file_tools_write_guards import star_contamination_warning
+from tools.builtin.files.tool import patch_tool, write_file_tool
+from tools.builtin.files.guards import star_contamination_warning
 
 _STAR_AUTH_LINE = 'cfg = {"Authorization: Bearer ***": 1}'
 _SENTINEL_AUTH_LINE = 'cfg = {"Authorization: Bearer «redacted-secret»": 1}'
@@ -136,16 +136,16 @@ class TestR3NeverBlocksNeverRewrites:
 
 class TestR3HelperContract:
     def test_blocker_quiet_when_line_predates_the_write(self):
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         # Re-writing a file whose sentinel line ALREADY exists must not lock the file.
         assert sentinel_writeback_blocker("/any/path", _SENTINEL_AUTH_LINE, _SENTINEL_AUTH_LINE) is None
 
     def test_blocker_fires_on_new_sentinel_line(self):
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         assert sentinel_writeback_blocker("/any/path", "", _SENTINEL_AUTH_LINE) is not None
 
     def test_blocker_ignores_real_credentials_and_bare_stars(self):
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         assert sentinel_writeback_blocker("/any/path", "", _REAL_AUTH_LINE) is None
         assert sentinel_writeback_blocker("/any/path", "", _STAR_AUTH_LINE) is None
 
@@ -188,11 +188,11 @@ class TestR3RevEPrefilterRecognitionDomain:
         'cfg = {"Authorization: ' + chr(0xab) + 'redacted-secret' + chr(0xbb) + '}',
     ], ids=["hex-brackets", "uni-brackets", "uni-sentinel", "literal-sentinel"])
     def test_prefilter_fires_on_every_scanner_visible_spelling(self, body: str):
-        from tools.file_tools_write_guards import sentinel_form_present
+        from tools.builtin.files.guards import sentinel_form_present
         assert sentinel_form_present(body), f"prefilter skipped scanner-visible form: {body!r}"
 
     def test_prefilter_still_skips_clean_text(self):
-        from tools.file_tools_write_guards import sentinel_form_present
+        from tools.builtin.files.guards import sentinel_form_present
         assert not sentinel_form_present('x = "\\x41lower"  # an A escape, no marker\n')
 
     def test_escaped_bracket_sentinel_write_is_refused_end_to_end(self, tmp_path: Path):
@@ -213,7 +213,7 @@ class TestR3RevEContextDomainCounts:
         # rev E's fixture re-indented and re-quoted the sentinel, so the texts never
         # matched even under rev-D's all-lines counting and the test could not fail the
         # old bug. Same line text, only the auth CONTEXT changes.
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         line = '"\u00abredacted-secret\u00bb",'
         previous = "# leftover docs from the old read view\n" + line + "\n"
         content = '"Authorization":\n' + line + "\n"
@@ -236,7 +236,7 @@ class TestR3RevEContextDomainCounts:
         # structure, not behavior, even when it fails with AssertionError — such cases
         # live in TestR3RevHStructuralRecordContract and classify as STRUCTURAL there.
         from collections import Counter
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _masked_auth_hits, sentinel_writeback_blocker)
 
         def _revD_reference_newly(content: str, previous: str) -> list[int]:
@@ -258,13 +258,13 @@ class TestR3RevEContextDomainCounts:
         assert sentinel_writeback_blocker("/any/path", previous, content) is not None
 
     def test_second_copy_of_existing_sentinel_line_is_refused(self):
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         previous = _SENTINEL_AUTH_LINE + "\n"
         content = _SENTINEL_AUTH_LINE + "\n" + _SENTINEL_AUTH_LINE + "\n"
         assert sentinel_writeback_blocker("/any/path", previous, content) is not None
 
     def test_auth_context_round_trip_stays_quiet(self):
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         # The predates-the-gate exemption must survive the domain change (no lockout).
         previous = _SENTINEL_AUTH_LINE + "\ndef main():\n    return 1\n"
         content = _SENTINEL_AUTH_LINE + "\ndef main():\n    return 2\n"
@@ -291,7 +291,7 @@ class TestR3RevEHostSnapshotNeverBlocks:
         _os.mkfifo(str(fifo))
         repo_root = Path(__file__).resolve().parents[2]
         code = (
-            "from tools.file_tools_write_guards import _plain_text_or_none\n"
+            "from tools.builtin.files.guards import _plain_text_or_none\n"
             f"assert _plain_text_or_none({str(fifo)!r}) is None\n"
             "print('FIFO-OK')\n"
         )
@@ -329,7 +329,7 @@ class TestR3RevFLineModelParity:
         # so the honest number for a user facing the file is 1. The old expectation (2)
         # leaked the decoded domain's private numbering into the user report.
         import re as _re
-        from tools.file_tools_write_guards import star_contamination_warning
+        from tools.builtin.files.guards import star_contamination_warning
         current = '    "Authorization":\\x0a***\n'
         msg = star_contamination_warning("/any/path", "x = 1\n", current)
         assert msg and " now contain " in msg, repr(msg)
@@ -342,7 +342,7 @@ class TestR3RevFLineModelParity:
         # never judge the fragments — a recognition-domain divergence. Both sides now
         # read the same flattened line list: fragments are invisible to BOTH, and the
         # single-line spelling stays visible to both.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_form_present)
 
         def scanner_hits(content: str) -> list[int]:
@@ -363,7 +363,7 @@ class TestR3RevFLineModelParity:
         # would fork the two numbering spaces again (E-F01's failure class). Rev G
         # (F-F01) keeps the splitlines convention but preserves the empty record a
         # line-final break opens — the record count equals what the landed bytes hold.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines, _line_escape_variants)
         raw_line = '    "Authorization":\\x0d\\u00abredacted-secret\\u00bb'
         decoded = _line_escape_variants(raw_line)
@@ -377,7 +377,7 @@ class TestR3RevFLineModelParity:
         # evidence of a behavioral differential in cross-tree runs). This case keeps the
         # BEHAVIORAL half: the F-F01 blank record must not fabricate a hit, and the
         # decoded LF + source LF pair must read as a real blank line.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines)
         hdr_break = '    "Authorization":\\x0a'
         sent_line = '    "\\u00abredacted-secret\\u00bb"'
@@ -407,7 +407,7 @@ class TestR3RevGLineBoundaries:
         # The reviewer's counterexample: rev-F's collapsed model pulled the sentinel
         # line directly under the suspended header (new hit at position 2). The landed
         # bytes hold header, BLANK, sentinel — no direct continuation, no refusal.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_writeback_blocker)
         content = self._HDR_BREAK + "\n" + self._SENT_LINE + "\n"
         assert _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE) == []
@@ -417,7 +417,7 @@ class TestR3RevGLineBoundaries:
     def test_mixed_original_blank_lines_stay_quiet(self):
         # Original blank lines on top of the decoded break — the empty-record rule must
         # not over- or under-count when the file ALREADY has blank runs around the header.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_writeback_blocker)
         content = self._HDR_BREAK + "\n\n" + self._SENT_LINE + "\n"
         assert _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE) == []
@@ -426,7 +426,7 @@ class TestR3RevGLineBoundaries:
     def test_true_in_line_continuation_is_still_refused_by_source_line(self):
         # Fixing the false hit must not lose the true one: the mask sits directly under
         # the decoded break INSIDE one source line -> refusal, reported as line 1.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines)
         content = self._IN_LINE + "\n"
         assert _newly_landed_mask_lines(content, "", _SENTINEL_FORMS_RE) == [1]
@@ -442,7 +442,7 @@ class TestR3RevGLineBoundaries:
     def test_previous_side_round_trip_quiet_and_copy_caught(self):
         # F-F01 asked for the previous-side regression: the empty-record rule applies to
         # the previous model too, so exemption math compares like with like.
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         payload = self._IN_LINE + "\n"
         assert sentinel_writeback_blocker("/any/path", payload, payload) is None, (
             "existing line-final-break payload must round-trip quiet")
@@ -453,7 +453,7 @@ class TestR3RevGLineBoundaries:
         # F-F02 collision shape: a decoded-domain hit at record position 2 (inside
         # source line 1) plus a raw-domain hit at line 3. Rev-F merged bare ints and
         # reported {2, 3} — line 2 holds no mask in the raw file. Rev-G reports {1, 3}.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines, sentinel_writeback_blocker)
         content = (self._IN_LINE + "\n"
                    '"Authorization":\n'
@@ -496,7 +496,7 @@ class TestR3RevHStructuralRecordContract:
     _SENT_DECODED = (_SENT_LINE.replace('\\u00ab', chr(0xab)) .replace('\\u00bb', chr(0xbb)))  # decoded spelling of the sentinel line
 
     def test_decoded_lf_break_keeps_the_opened_blank(self):
-        from tools.file_tools_write_guards import _line_escape_variants
+        from tools.builtin.files.guards import _line_escape_variants
         assert _line_escape_variants(
             self._HDR_BREAK + "\n" + self._SENT_LINE + "\n") == [
             (1, '    "Authorization":'), (1, ""), (2, '    "«redacted-secret»"')]
@@ -504,14 +504,14 @@ class TestR3RevHStructuralRecordContract:
     def test_double_trailing_decoded_break_keeps_both_blanks(self):
         # decoded LF + decoded LF + source LF = THREE breaks in the landed stream: the
         # content line plus TWO blank records, all under source line 1.
-        from tools.file_tools_write_guards import _line_escape_variants
+        from tools.builtin.files.guards import _line_escape_variants
         assert _line_escape_variants(self._HDR_BREAK + "\\x0a" + "\n") == [
             (1, '    "Authorization":'), (1, ""), (1, "")]
 
     def test_line_final_break_at_end_of_stream_opens_no_record(self):
         # rev H contract (intentional rev-G change): 'X\\x0d' with no following text
         # landed holds NO second line, so no phantom empty record; splitlines agrees.
-        from tools.file_tools_write_guards import _line_escape_variants
+        from tools.builtin.files.guards import _line_escape_variants
         assert _line_escape_variants("A\\x0d") == [(1, "A")]
 
     def test_cr_plus_lf_from_separate_chunks_merges_to_one_boundary(self):
@@ -520,7 +520,7 @@ class TestR3RevHStructuralRecordContract:
         # a separate boundary before it, so the stream holds A, blank, B — splitlines
         # agrees, and the merged-boundary record maps to its own source line (G-F01
         # failure family, straddling shape).
-        from tools.file_tools_write_guards import _line_escape_variants
+        from tools.builtin.files.guards import _line_escape_variants
         assert _line_escape_variants("A\\x0d\r\\x0aB\n") == [
             (1, "A"), (1, ""), (2, "B")]
 
@@ -553,7 +553,7 @@ class TestR3RevHStructuralRecordContract:
         # For every pair of decoded break kinds and every source terminator mix, the
         # model's record texts equal str.splitlines of the independently expanded stream.
         import itertools
-        from tools.file_tools_write_guards import _line_escape_variants
+        from tools.builtin.files.guards import _line_escape_variants
         terminators = {"LF": "\n", "CRLF": "\r\n", "CR": "\r", "NONE": ""}
         checked = 0
         for (k1, k2), (t1n, t1) in itertools.product(
@@ -574,7 +574,7 @@ class TestR3RevHStructuralRecordContract:
         # the earlier revisions: blank opened INSIDE chunk 1 stays line 1; the line
         # after a merged CR+LF starts at chunk 2 and maps to 2; the straddling case
         # merges across the chunk join.
-        from tools.file_tools_write_guards import _line_escape_variants
+        from tools.builtin.files.guards import _line_escape_variants
         hdr, sent = self._HDR_BREAK, self._SENT_LINE
         assert _line_escape_variants(hdr + "\n" + sent + "\n") == [
             (1, '    "Authorization":'), (1, ""), (2, '    "«redacted-secret»"')]
@@ -590,7 +590,7 @@ class TestR3RevHStructuralRecordContract:
         # then a source LF is ONE landed CRLF boundary, so the record list equals the two
         # physical lines of the landed stream exactly, no fabricated blank between them
         # (the rev G model minted one and thereby separated the real continuation).
-        from tools.file_tools_write_guards import _line_escape_variants
+        from tools.builtin.files.guards import _line_escape_variants
         content = self._HDR_BREAK_CR + chr(10) + self._SENT_LINE + chr(10)
         assert [text for _src, text in _line_escape_variants(content)] == [
             self._HDR_PLAIN, self._SENT_DECODED]
@@ -615,7 +615,7 @@ class TestR3RevHLineBoundaryEquivalence:
         # (text equality, no fabricated blank) is structural and now lives in
         # TestR3RevHStructuralRecordContract.test_g01_replica_record_shape..., so any
         # red inside this class is a genuine business differential.
-        from tools.file_tools_write_guards import (
+        from tools.builtin.files.guards import (
             _SENTINEL_FORMS_RE, _newly_landed_mask_lines,
             sentinel_writeback_blocker)
         content = (TestR3RevHStructuralRecordContract._HDR_BREAK_CR + chr(10)
@@ -639,7 +639,7 @@ class TestR3RevHLineBoundaryEquivalence:
         # BOTH models, so there is no hit anywhere and the exemption stays quiet — and a
         # payload that DOES hit (CRLF shape) round-trips quiet too while one more copy
         # of it is caught.
-        from tools.file_tools_write_guards import sentinel_writeback_blocker
+        from tools.builtin.files.guards import sentinel_writeback_blocker
         quiet = ('    "Authorization":\\x0a\n'
                  '    "' + chr(92) + 'u00abredacted-secret' + chr(92) + 'u00bb"\n')
         assert sentinel_writeback_blocker("/any/path", quiet, quiet) is None

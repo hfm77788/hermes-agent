@@ -365,7 +365,7 @@ class TestWriteBackBlockedEndToEnd:
 
     def test_read_view_written_back_is_refused(self, tmp_path):
         import json as _json
-        from tools.file_tools import write_file_tool
+        from tools.builtin.files.tool import write_file_tool
         p = tmp_path / "svc.py"
         auth = "Author" + "ization"
         bel = "Be" + "arer "

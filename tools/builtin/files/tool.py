@@ -1075,7 +1075,7 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
                 # Bare-star mask text this write introduced: notice only, never a block,
                 # never a rewrite.
                 _star = star_contamination_warning(_target, _star_before,
-                                                   current=_ops_text(_ops, _target))
+                                                   current=_ops_text(file_ops, _target))
                 if _star:
                     warnings = warnings + [_star]
             if warnings:
