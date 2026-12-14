@@ -75,15 +75,56 @@ class TestR3StarAlertWriteFile:
         res = _write(p, _STAR_AUTH_LINE + "\n")      # same content again: silent
         assert "mask text" not in _warning(res)
 
-    def test_placeholder_and_prose_stars_do_not_warn(self, tmp_path: Path):
+    def test_prose_stars_now_trip_the_any_line_notice(self, tmp_path: Path):
+        # 2026-12-11 (gov t_53ef344a 12-09 shape): the notice net is no longer header-scoped.
+        # Round-2 review B-06: keep this case PURE prose — an Authorization line here would
+        # fire the pre-existing header net and prove nothing about the any-line expansion.
         p = tmp_path / "readme.md"
-        res = _write(p, "***bold section***\nAuthorization: Bearer $VAR\n")
+        res = _write(p, "***bold section***\ndivider: ***\n")
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"any-line notice missing: {res!r}"
+        assert p.read_text() == "***bold section***\ndivider: ***\n"
+
+    def test_header_star_line_also_notices(self, tmp_path: Path):
+        # The header-scoped behaviour is preserved (and reported) alongside the new net.
+        p = tmp_path / "auth.md"
+        res = _write(p, "Authorization: Bearer ***\n")
+        assert "error" not in res
+        assert "mask text" in _warning(res)
+
+    def test_clean_prose_stays_quiet(self, tmp_path: Path):
+        p = tmp_path / "readme.md"
+        res = _write(p, "plain prose without any mask form\n")
         assert "mask text" not in _warning(res)
 
-    def test_stars_without_authorization_line_do_not_warn(self, tmp_path: Path):
+    def test_mask_text_without_authorization_line_notices_but_lands(self, tmp_path: Path):
+        # 2026-12-11 (12-09 shape): non-header mask text is now NOTICED (it used to be
+        # silent). It is never refused — the sentinel refusal stays header-scoped on
+        # purpose (prose/test fixtures may carry the marker legitimately) — and the
+        # bytes land verbatim so the writer can see exactly what it wrote.
         p = tmp_path / "notes.txt"
-        res = _write(p, "divider: ***\nsigned: «redacted-formatter»\n")
-        assert "mask text" not in _warning(res)
+        res = _write(p, "divider: ***\nsigned: \u00abredacted-formatter\u00bb\n")
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"non-header mask text stayed silent: {res!r}"
+        assert p.read_text() == "divider: ***\nsigned: \u00abredacted-formatter\u00bb\n"
+
+    def test_bracketed_pem_notice_lands(self, tmp_path: Path):
+        # rev I: the [REDACTED PRIVATE KEY] shape is redactor output too — newly landing it
+        # on a non-header line must surface as a notice (still never a block or a rewrite).
+        p = tmp_path / "keynote.md"
+        res = _write(p, "stored key: [REDACTED PRIVATE KEY]\n")
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"bracketed sentinel stayed silent: {res!r}"
+        assert "[REDACTED PRIVATE KEY]" in p.read_text()
+
+    def test_kv_test_literal_writeback_notices(self, tmp_path: Path):
+        # The gov t_53ef344a 12-09 case: a display view collapsed three distinct test
+        # literals into one star mask on a KV line. It must surface on write.
+        p = tmp_path / "test_replay.py"
+        res = _write(p, 'idempotency_key="***"\n')
+        assert "error" not in res
+        assert "mask text" in _warning(res), f"KV star write-back stayed silent: {res!r}"
+        assert p.read_text() == 'idempotency_key="***"\n'
 
 
 class TestR3StarAlertPatch:
@@ -649,3 +690,23 @@ class TestR3RevHLineBoundaryEquivalence:
             "existing CRLF-continuation sentinel line must stay exempt")
         assert sentinel_writeback_blocker("/any/path", hit, hit + hit) is not None, (
             "one MORE CRLF-continuation copy must be refused")
+
+
+class TestR4NoticeFamilyBoundary:
+    """Round-3 review C-05 advisory: the NOTICE family must match the marker shapes the
+    redactor really emits, not any word that merely starts the same way — plain prose such
+    as ``[REDACTEDNESS]`` must stay quiet, or every document using that word pages someone.
+    """
+
+    @pytest.mark.parametrize("text,expected", [
+        ("x [REDACTED] y", True),
+        ("x [REDACTED PRIVATE KEY] y", True),
+        ("auth\u00abredacted-secret\u00bb", True),
+        ("auth\u00abredacted:ghp_\u2026\u00bb", True),
+        ("a *** b", True),
+        ("x [REDACTEDNESS] y", False),
+        ("x \u00abredactedX\u00bb y", False),
+    ])
+    def test_notice_family_boundary(self, text, expected):
+        from tools.builtin.files.guards import _STAR_MASK_FORMS_RE
+        assert bool(_STAR_MASK_FORMS_RE.search(text)) is expected, text

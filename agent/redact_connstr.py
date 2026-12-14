@@ -133,7 +133,15 @@ def _kv_value_end(line: str, i: int, semicolon: bool) -> int:
     return min(j, n)
 
 
-def _redact_kv_connection_line(line: str, code_file: bool) -> str:
+def _redact_kv_connection_line(line: str, code_file: bool, mask=None) -> str:
+    """Mask the Password/Pwd value of one keyword/value connection-string line.
+
+    ``mask`` maps the password text to its replacement marker. Callers on the file-read
+    channel pass the non-reusable sentinel so a read view never hands back literal stars
+    that an agent can write straight over the real password (gov t_53ef344a, 2026-12-09
+    form); the default keeps the historical ``***`` display text byte-identical.
+    """
+    marker = mask or (lambda _value: "***")
     if not _KV_CONNSTR_GATE_RE.search(line) or not _KV_CONNSTR_COMPANION_RE.search(line):
         return line
     semicolon = _KV_SEMICOLON_FIELD_RE.search(line) is not None
@@ -163,11 +171,11 @@ def _redact_kv_connection_line(line: str, code_file: bool) -> str:
                 not _KV_CONNSTR_PW_RE.search(line, vstart, vend)):
             continue
         if value[0] == "{" and semicolon:
-            masked = "{***}"
+            masked = "{" + marker(bare) + "}"
         elif value[0] in "\"'" and len(value) > 1 and value[-1] == value[0]:
-            masked = f"{value[0]}***{value[0]}"
+            masked = value[0] + marker(bare) + value[0]
         else:
-            masked = "***"
+            masked = marker(value)
         out.append(line[pos:vstart])
         out.append(masked)
         pos = vend
@@ -177,8 +185,54 @@ def _redact_kv_connection_line(line: str, code_file: bool) -> str:
     return "".join(out)
 
 
-def _redact_kv_connection_strings(text: str, code_file: bool) -> str:
+def _redact_kv_connection_strings(text: str, code_file: bool, mask=None) -> str:
     """Mask ``Password=``/``Pwd=`` values inside keyword/value connection strings, one
-    companion-key scan per line."""
-    return "".join(_redact_kv_connection_line(line, code_file)
+    companion-key scan per line. ``mask`` selects the replacement (default ``***``)."""
+    if mask is None:
+        return "".join(_redact_kv_connection_line(line, code_file, mask)
+                       for line in text.splitlines(keepends=True))
+    # Round-7 review G-05: the read view prefixes every line with ``NNN|`` and the key
+    # boundary class ``(?<![^;"'])`` rejects a name right behind that pipe, so the FIRST
+    # companion key of a gutter line (``1|Host=db;Password=***;``) failed the gate and
+    # the whole line echoed the legacy star mask. A legal gutter prefix is peeled, the
+    # body runs the unchanged per-line pass, and the prefix returns byte-for-byte.
+    return "".join(_gutter_peeled_line(line, _redact_kv_connection_line, code_file, mask)
+                   for line in text.splitlines(keepends=True))
+
+
+_GUTTER_PREFIX_RE = re.compile(r"[ \t]*\d{1,7}\|(?=.)")
+
+
+def _gutter_peeled_line(line: str, fn, *args) -> str:
+    """Run a line-local masking ``fn`` with read view ``NNN|`` gutter(s) peeled off.
+
+    Round-8 review H-04: real files already carry a numbered text (``1|Host=db;…``), and
+    the read tool adds its OWN line number on top — one peel left the inner pipe blocking
+    the first key again. Consecutive legal prefixes are peeled (bounded by four), EVERY
+    prefix byte returns in place, and an illegal prefix is never peeled. The pattern is
+    unanchored: ``match(line, pos)`` pins each attempt at ``pos`` itself.
+    """
+    pos = 0
+    for _ in range(4):
+        split = _GUTTER_PREFIX_RE.match(line, pos)
+        if split is None:
+            break
+        pos = split.end()
+    if pos == 0:
+        return fn(line, *args)
+    return line[:pos] + fn(line[pos:], *args)
+
+
+def redact_view_prefixed_pass(text: str, fn) -> str:
+    """Apply a line-bounded regex ``fn`` through a read view's ``NNN|`` gutter prefix.
+
+    G-05 family: every ``Name=value`` boundary class in this module (and the Azure pass)
+    treats the gutter pipe as blocking context, so the first key behind it is invisible.
+    The patterns never cross a line, so running them per line with the legal prefix
+    peeled and restored is result-identical on every other line — and display/log
+    callers never enter the read channel that adds this prefix.
+    """
+    if "|" not in text:
+        return fn(text)
+    return "".join(_gutter_peeled_line(line, fn)
                    for line in text.splitlines(keepends=True))

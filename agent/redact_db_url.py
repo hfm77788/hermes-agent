@@ -47,7 +47,7 @@ def _is_template_value(value: str) -> bool:
     return value.startswith(("{", "${")) or _is_userinfo_placeholder(value)
 
 
-def _mask_query_params(query: str) -> str:
+def _mask_query_params(query: str, marker: str = "***") -> str:
     out, pos = [], 0
     while (key := _QUERY_PW_KEY_RE.search(query, pos)) is not None:
         head_end = _QUERY_PW_HEAD_RE.match(query, key.end()).end()
@@ -59,11 +59,15 @@ def _mask_query_params(query: str) -> str:
             continue
         pos = _QUERY_PW_REST_RE.match(query, head_end).end()
         # A template is kept only as the whole value: ``PASSWORD;Zq7x`` or ``{pw};Zq7x`` is data.
-        out.append(head if pos == head_end and _is_template_value(head) else "***" if pos > key.end() else "")
+        out.append(head if pos == head_end and _is_template_value(head) else marker if pos > key.end() else "")
     out.append(query[pos:])
     return "".join(out)
 
 
-def redact_db_url_query_passwords(text: str) -> str:
-    """Mask ``password=``/``pwd=``/``passwd=``/``sslpassword=`` values in DB URL query strings."""
-    return _DB_URL_QUERY_RE.sub(lambda u: _mask_query_params(u.group(0)), text)
+def redact_db_url_query_passwords(text: str, marker: str = "***") -> str:
+    """Mask ``password=``/``pwd=``/``passwd=``/``sslpassword=`` values in DB URL query strings.
+
+    ``marker`` selects the replacement text: read views pass the non-reusable sentinel so the
+    view cannot be written back over the real password; the default keeps the ``***`` display.
+    """
+    return _DB_URL_QUERY_RE.sub(lambda u: _mask_query_params(u.group(0), marker), text)
