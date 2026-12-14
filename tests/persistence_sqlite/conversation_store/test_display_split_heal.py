@@ -109,3 +109,92 @@ class TestSplitDisplayGenerationProjectsOnce:
             ("chat", _encode_content("same reply")))
 
         assert len(orders) == 1
+
+
+# --- Targeted function-level coverage for the display_identity index patch ---
+# Added with the transcript_repair.py change (PR for pa-984e718213cd4b39):
+# proves the NULL branches and the non-null peer recovery at function level.
+from pathlib import Path
+
+import sqlite3
+
+from persistence.sqlite.conversation._store.transcript_repair import (
+    _active_message_row,
+    _rewrite_row,
+    _OWNED_COLUMNS,
+)
+def _conn(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _insert(conn, sid, role, active, identity, ts, content):
+    cur = conn.execute(
+        "INSERT INTO messages (session_id, role, active, compacted, display_identity, timestamp, content) "
+        "VALUES (?, ?, ?, 0, ?, ?, ?)",
+        (sid, role, active, identity, ts, content),
+    )
+    conn.commit()
+    return cur.lastrowid
+
+
+def _setup(tmp_path):
+    db = StoreHolder(Path(tmp_path) / "state.db")
+    create_session(db, "s1", source="desktop")
+    return Path(tmp_path) / "state.db"
+
+
+def test_null_identity_returns_addressed_row(tmp_path):
+    path = _setup(tmp_path)
+    conn = _conn(path)
+    rid = _insert(conn, "s1", "assistant", 0, None, 10.0, "hello")
+    row = _active_message_row(conn, "s1", rid, "assistant")
+    assert row["id"] == rid
+
+
+def test_timestamp_clone_matches_via_is(tmp_path):
+    path = _setup(tmp_path)
+    conn = _conn(path)
+    rid = _insert(conn, "s1", "assistant", 0, b"ident-A", 3.0, "same")
+    clone = _insert(conn, "s1", "assistant", 1, b"ident-A", 3.0, "same")
+    row = _active_message_row(conn, "s1", rid, "assistant")
+    assert row["id"] == clone
+
+
+def test_nonnull_identity_no_clone_returns_row(tmp_path):
+    path = _setup(tmp_path)
+    conn = _conn(path)
+    rid = _insert(conn, "s1", "assistant", 0, b"ident-B", 5.0, "x")
+    _insert(conn, "s1", "assistant", 1, b"ident-C", 5.0, "x")
+    row = _active_message_row(conn, "s1", rid, "assistant")
+    assert row["id"] == rid
+
+
+def test_rewrite_row_recovers_nonnull_peers(tmp_path):
+    path = _setup(tmp_path)
+    conn = _conn(path)
+    target = _insert(conn, "s1", "assistant", 1, b"old-id", 7.0, "before")
+    p1 = _insert(conn, "s1", "assistant", 1, b"old-id", 7.0, "peer1")
+    p2 = _insert(conn, "s1", "assistant", 1, b"old-id", 7.0, "peer2")
+    conn.execute("UPDATE messages SET display_order = 999 WHERE id IN (?, ?)", (p1, p2))
+    conn.commit()
+    trow = conn.execute("SELECT * FROM messages WHERE id = ?", (target,)).fetchone()
+    serialized = {c: trow[c] for c in _OWNED_COLUMNS}
+    serialized["content"] = "after"
+    serialized["display_metadata"] = trow["display_metadata"]
+    # New identity differs from the old one, so only the old-peer query
+    # (site 1, = ?) can restore the peers: the new-identity peer query
+    # finds nobody. This isolates the patched path.
+    serialized["display_identity"] = b"new-id"
+    _rewrite_row(conn, "s1", trow, serialized)
+    conn.commit()
+    got = conn.execute("SELECT content FROM messages WHERE id = ?", (target,)).fetchone()
+    assert got["content"] == "after"
+    trow2 = conn.execute("SELECT display_identity FROM messages WHERE id = ?", (target,)).fetchone()
+    assert trow2["display_identity"] == b"new-id"
+    peers = conn.execute(
+        "SELECT display_identity, display_order FROM messages WHERE id IN (?, ?) ORDER BY id",
+        (p1, p2)).fetchall()
+    assert all(r["display_identity"] == b"old-id" for r in peers)
+    assert all(r["display_order"] == p1 for r in peers)

@@ -285,11 +285,14 @@ def _rewrite_row(
 ) -> None:
     """Rewrite one durable payload whose digest matched the live dict's last committed version."""
     old_identity = target_row["display_identity"]
+    # old_identity is known non-None here (guarded below): use = so the query can
+    # use the partial idx_messages_display_identity (WHERE display_identity IS NOT NULL);
+    # IS ? cannot prove non-nullness to the planner and forces a scan.
     old_peer_ids = [
         int(row["id"])
         for row in conn.execute(
             "SELECT id FROM messages WHERE session_id = ? AND id != ? "
-            "AND (active = 1 OR compacted = 1) AND display_identity IS ?",
+            "AND (active = 1 OR compacted = 1) AND display_identity = ?",
             (session_id, target_row["id"], old_identity),
         ).fetchall()
     ] if old_identity is not None else []
@@ -373,9 +376,12 @@ def _active_message_row(conn: sqlite3.Connection, session_id: str, row_id: int, 
     if row["display_identity"] is None:
         return row
     payload_predicates = " AND ".join(f"{column} IS ?" for column in _REPAIR_COLUMNS)
+    # display_identity is known non-None here (the None case returned above): use =
+    # so the partial idx_messages_display_identity applies; timestamp keeps IS ?
+    # (NULL-safe semantics for the payload match are unchanged).
     clones = conn.execute(
         "SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role = ? "
-        "AND display_identity IS ? AND timestamp IS ? AND id != ? AND "
+        "AND display_identity = ? AND timestamp IS ? AND id != ? AND "
         f"{payload_predicates} ORDER BY id DESC LIMIT 2",
         (
             session_id,
