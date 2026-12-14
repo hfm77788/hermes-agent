@@ -183,11 +183,18 @@ def test_rewrite_row_recovers_nonnull_peers(tmp_path):
     serialized = {c: trow[c] for c in _OWNED_COLUMNS}
     serialized["content"] = "after"
     serialized["display_metadata"] = trow["display_metadata"]
-    serialized["display_identity"] = b"old-id"
+    # New identity differs from the old one, so only the old-peer query
+    # (site 1, = ?) can restore the peers: the new-identity peer query
+    # finds nobody. This isolates the patched path.
+    serialized["display_identity"] = b"new-id"
     _rewrite_row(conn, "s1", trow, serialized)
     conn.commit()
     got = conn.execute("SELECT content FROM messages WHERE id = ?", (target,)).fetchone()
     assert got["content"] == "after"
-    orders = conn.execute(
-        "SELECT display_order FROM messages WHERE id IN (?, ?) ORDER BY id", (p1, p2)).fetchall()
-    assert all(r["display_order"] == target for r in orders)
+    trow2 = conn.execute("SELECT display_identity FROM messages WHERE id = ?", (target,)).fetchone()
+    assert trow2["display_identity"] == b"new-id"
+    peers = conn.execute(
+        "SELECT display_identity, display_order FROM messages WHERE id IN (?, ?) ORDER BY id",
+        (p1, p2)).fetchall()
+    assert all(r["display_identity"] == b"old-id" for r in peers)
+    assert all(r["display_order"] == p1 for r in peers)
