@@ -894,7 +894,7 @@ class TestRound6ReviewCounterexamples:
         # Round-5 review E-02 acceptance: the REAL tools.file_tools.read_file_tool (gutter
         # prefix, cross task_id, disk untouched), not a no-prefix function probe.
         import json as _json
-        from tools.file_tools import read_file_tool
+        from tools.builtin.files.tool import read_file_tool
         body = ("Cookie: " + self._STAR + "\n"
                 + "Set-Cookie: " + self._STAR + "\n"
                 + "Cookie: " + self._STAR + "; Path=/\n"
@@ -1033,7 +1033,7 @@ class TestRound7ReviewCounterexamples:
         # Round-6 review F-02 acceptance: indented rows through the REAL read tool,
         # cross task_id, independent shape checks, disk untouched.
         import json as _json
-        from tools.file_tools import read_file_tool
+        from tools.builtin.files.tool import read_file_tool
         body = ("  " + self._COOKIE + self._STAR + self._NL
                 + self._TAB + "Set-Cookie: " + self._STAR + self._NL
                 + "   " + self._AUTH + self._STAR + self._F + self._NL
@@ -1181,7 +1181,7 @@ class TestRound8ReviewCounterexamples:
         # G-05 acceptance through the REAL read tool: gutter preserved byte-for-byte,
         # the first key behind the pipe converts, disk untouched, view re-reads stable.
         import json as _json
-        from tools.file_tools import read_file_tool
+        from tools.builtin.files.tool import read_file_tool
         body = ("Host=db;Password=" + self._STAR + self._NL
                 + "AccountKey=" + self._F + "&SharedAccessSignature=" + self._STAR + self._NL
                 + "https://h/api?Password=" + self._STAR + self._NL)
@@ -1269,7 +1269,7 @@ class TestRound9ReviewCounterexamples:
 
     def test_r9_real_tool_reads_numbered_file(self, tmp_path):
         import json as _json
-        from tools.file_tools import read_file_tool
+        from tools.builtin.files.tool import read_file_tool
         body = ("1|Host=db;Password=" + self._STAR + ";" + chr(10)
                 + "  2|AccountKey=" + self._F + "&SharedAccessSignature=" + self._STAR + chr(10)
                 + "3|Cookie: " + self._STAR + chr(10)
@@ -1399,7 +1399,7 @@ class TestRound10ReviewCounterexamples:
         # all gaps, three CLIs) keeps '  "argument"' — including its leading
         # whitespace — in the cross-task view, on disk untouched, re-read stable.
         import json as _json
-        from tools.file_tools import read_file_tool
+        from tools.builtin.files.tool import read_file_tool
         lines = []
         for cli in self._CLIS:
             for _, gap in self._GAPS:

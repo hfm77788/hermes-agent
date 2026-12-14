@@ -708,5 +708,5 @@ class TestR4NoticeFamilyBoundary:
         ("x \u00abredactedX\u00bb y", False),
     ])
     def test_notice_family_boundary(self, text, expected):
-        from tools.file_tools_write_guards import _STAR_MASK_FORMS_RE
+        from tools.builtin.files.guards import _STAR_MASK_FORMS_RE
         assert bool(_STAR_MASK_FORMS_RE.search(text)) is expected, text
